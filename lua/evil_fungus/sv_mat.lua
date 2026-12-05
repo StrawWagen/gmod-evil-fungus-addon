@@ -36,7 +36,7 @@ Mat.EMPTY = EMPTY
 Mat.FUSE = FUSE
 
 function EvilFungus.NewMat()
-	return setmetatable({ nodes = {}, count = 0, cells = {}, full = {}, air = {}, burning = {}, woven = {}, wovenCount = 0,
+	return setmetatable({ nodes = {}, count = 0, cells = {}, cellCount = 0, full = {}, air = {}, burning = {}, woven = {}, wovenCount = 0,
 		settled = {}, settledCount = 0, felt = {}, sleeping = 0, nextId = 1 }, Mat)
 end
 
@@ -70,6 +70,7 @@ local function Place(self, node)
 	if not cell then
 		cell = {}
 		self.cells[key] = cell
+		self.cellCount = self.cellCount + 1
 	end
 	cell[node] = true
 	node.cell = key
@@ -86,12 +87,19 @@ end
 -- Strands never move, so their position is also kept as plain numbers. Reading a Vector costs a call into the engine.
 local function Unpack(node)
 	node.x, node.y, node.z = node.pos:Unpack()
-	node.up = node.normal.z
+	node.nx, node.ny, node.nz = node.normal:Unpack()
+	node.up = node.nz
 end
 
--- A hidden strand is server-only: the client never hears about it or any link to it.
-function Mat:Add(pos, normal, height, hidden)
-	local node = { pos = pos, normal = normal, m = 0, edges = {}, air = height and true or nil, height = height or 0, born = CurTime(), hidden = hidden or nil }
+-- A hidden strand is server-only: the client never hears about it or any link to it. A strand of a patch grown
+-- from a dense spore is dense itself, so the mat-wide flag stands in for the per-strand one.
+function Mat:Add(pos, normal, height, hidden, dense)
+	if dense == nil then dense = self.dense end
+	-- Hardening off means nothing new comes out dense, however it got asked for. Strands already dense stay that
+	-- way: the client only ever hears about a strand turning dense, never back, so turning it off only stops it
+	-- spreading until the map reloads.
+	if dense and EvilFungus.Setting("dense") <= 0 then dense = nil end
+	local node = { pos = pos, normal = normal, m = 0, edges = {}, air = height and true or nil, height = height or 0, born = CurTime(), hidden = hidden or nil, dense = dense or nil }
 	Unpack(node)
 	Place(self, node)
 	if EvilFungus.Net and not hidden then EvilFungus.Net.Node(node) end
@@ -103,7 +111,10 @@ local function Unplace(self, node)
 	local cell = self.cells[node.cell]
 	if cell then
 		cell[node] = nil
-		if next(cell) == nil then self.cells[node.cell] = nil end
+		if next(cell) == nil then
+			self.cells[node.cell] = nil
+			self.cellCount = self.cellCount - 1
+		end
 	end
 	self.full[node], self.air[node], self.burning[node] = nil, nil, nil
 	self.nodes[node.id] = nil
@@ -142,7 +153,7 @@ function Mat:Absorb(other)
 		for node in pairs(set) do mine[node] = true end
 		self.felt[cell] = mine
 	end
-	other.nodes, other.cells, other.full, other.air, other.burning, other.count = {}, {}, {}, {}, {}, 0
+	other.nodes, other.cells, other.cellCount, other.full, other.air, other.burning, other.count = {}, {}, 0, {}, {}, {}, 0
 	other.woven, other.wovenCount, other.settled, other.settledCount, other.felt = {}, 0, {}, 0, {}
 	other.mins, other.maxs = nil, nil
 end
@@ -189,7 +200,10 @@ function Mat:Remove(node)
 	local cell = self.cells[node.cell]
 	if cell then
 		cell[node] = nil
-		if next(cell) == nil then self.cells[node.cell] = nil end
+		if next(cell) == nil then
+			self.cells[node.cell] = nil
+			self.cellCount = self.cellCount - 1
+		end
 	end
 	for _, e in ipairs(node.edges) do
 		local other = e.a == node and e.b or e.a
@@ -217,6 +231,23 @@ function Mat:Remove(node)
 	self.count = self.count - 1
 	node.dead = true
 	if node.sleepers and not node.waking then Bury(self, node) end
+end
+
+-- Hardens exactly this strand. Dense only ever turns on, so the client hears about it once.
+function Mat:Harden(node)
+	if node.dense or node.dead or node.felt or node.burn then return end
+	if EvilFungus.Setting("dense") <= 0 then return end
+	node.dense = true
+	if EvilFungus.Net and not node.hidden then EvilFungus.Net.Dense(node) end
+end
+
+-- A strand torn out of the mat hardens what's still joined to it: every strand connected to the spot it
+-- came from turns dense, body or not. Fire is the exception, and its caller doesn't ask for this when a
+-- strand burns.
+function Mat:Densify(node)
+	for _, e in ipairs(node.edges) do
+		self:Harden(e.a == node and e.b or e.a)
+	end
 end
 
 function Mat:Weave(node, catch)
@@ -265,15 +296,34 @@ function Mat:SetMass(node, m)
 	self.full[node] = m > EMPTY or nil
 end
 
+-- A big radius covers far more cells than the mat has, since the mat is only a skin. Past that, it's quicker to look at the cells that exist.
 function Mat:Near(pos, radius, visit)
 	local r2 = radius * radius
 	local px, py, pz = pos:Unpack()
 	local x0, y0, z0 = math.floor((px - radius) / CELL), math.floor((py - radius) / CELL), math.floor((pz - radius) / CELL)
 	local x1, y1, z1 = math.floor((px + radius) / CELL), math.floor((py + radius) / CELL), math.floor((pz + radius) / CELL)
+	local cells = self.cells
+	-- Past the number of cells the mat actually has, walking those beats walking the box.
+	if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > (self.cellCount or 0) then
+		for key, cell in pairs(cells) do
+			-- Undo Key: ix * 1048576 + iy * 1024 + iz, each offset by 512.
+			local iz = key % 1024 - 512
+			local iy = math.floor(key / 1024) % 1024 - 512
+			local ix = math.floor(key / 1048576) - 512
+			if ix >= x0 and ix <= x1 and iy >= y0 and iy <= y1 and iz >= z0 and iz <= z1 then
+				for node in pairs(cell) do
+					local dx, dy, dz = node.x - px, node.y - py, node.z - pz
+					local d2 = dx * dx + dy * dy + dz * dz
+					if d2 <= r2 and visit(node, d2) == false then return end
+				end
+			end
+		end
+		return
+	end
 	for ix = x0, x1 do
 		for iy = y0, y1 do
 			for iz = z0, z1 do
-				local cell = self.cells[Key(ix, iy, iz)]
+				local cell = cells[Key(ix, iy, iz)]
 				if cell then
 					for node in pairs(cell) do
 						local dx, dy, dz = node.x - px, node.y - py, node.z - pz
@@ -352,12 +402,34 @@ function Mat:Crowded(pos, normal, spacing)
 	return crowded
 end
 
-function Mat:Grow(from, dir, now, spacing)
+-- Crowded only by this mat's own strands that carry no body: leftovers lying where a route has to get
+-- across. Felt still blocks; that is unfolded by Demerge rather than grown over.
+function Mat:LeftoverOnly(pos, normal, spacing, body)
+	if self:Covered(pos, normal) then return false end
+	local found, live = false, false
+	self:Near(pos, spacing or SPACING, function(node)
+		if node.normal:Dot(normal) > 0.3 then
+			found = true
+			if body[node] then
+				live = true
+				return false
+			end
+		end
+	end)
+	return found and not live
+end
+
+function Mat:Grow(from, dir, now, spacing, through)
 	local pos, normal = self:Walk(from, dir, spacing and spacing * 1.5)
-	if not pos or self:Crowded(pos, normal, spacing) then return end
+	if not pos then return end
+	if self:Crowded(pos, normal, spacing) then
+		-- through is the route's body set: on a route, a landing spot held only by bodyless leftovers is grown
+		-- over anyway, so the stretch can finish and the body joins the leftovers instead of stopping at them.
+		if not (through and self:LeftoverOnly(pos, normal, spacing, through)) then return end
+	end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
 
-	local node = self:Add(pos, normal)
+	local node = self:Add(pos, normal, nil, nil, from.dense)
 	self:Link(from, node, now)
 	self:Near(pos, FUSE, function(other)
 		if other ~= node and other ~= from and Mat.Facing(node, other) and not self:Linked(node, other)
@@ -374,7 +446,7 @@ function Mat:Leap(from, pos, normal, now, force)
 	-- for Crowded to refuse; that proximity is what used to count as reaching it.
 	if not force and self:Crowded(pos, normal) then return end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
-	local node = self:Add(pos, normal)
+	local node = self:Add(pos, normal, nil, nil, from.dense)
 	self:Link(from, node, now)
 	self:Near(pos, FUSE, function(other)
 		if other ~= node and other ~= from and Mat.Facing(node, other) and not self:Linked(node, other)
@@ -395,7 +467,7 @@ function Mat:Rise(from, dir, now)
 	if self:Crowded(pos, from.normal) then return end
 	if bit.band(util.PointContents(pos), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
 
-	local node = self:Add(pos, from.normal, from.height + 1)
+	local node = self:Add(pos, from.normal, from.height + 1, nil, from.dense)
 	self:Link(from, node, now)
 	return node
 end
@@ -406,12 +478,41 @@ local function Surface(start, normal, reach)
 	return tr.HitPos, tr.HitNormal
 end
 
--- Folds quiet strands into one patch that stands in for them in everything the mat works out. The same
--- goes one level up: a straight run of patches folds into one run, with the patches asleep inside it.
--- With keep, the strands themselves are only put to sleep: the client goes on drawing them exactly as they
--- were, and the patch standing in for them is hidden. Without it they're gone for good and the client gets
--- the patch instead.
-function Mat:Fold(list, cell, now, keep)
+-- The pieces a group of strands is actually joined into, by its own edges. A fold may only contract one of
+-- them: the patch it leaves carries the union of every member's outside links, so folding two unjoined
+-- clumps puts a junction in the mat's graph where the ground has a break, and body, flow and the goal's
+-- distance field all read that graph until something near wakes the strands and the real edges come back.
+local function Components(list)
+	local inside, seen, parts = {}, {}, {}
+	for _, node in ipairs(list) do inside[node] = true end
+	for _, node in ipairs(list) do
+		if not seen[node] then
+			local part, stack = {}, { node }
+			seen[node] = true
+			while #stack > 0 do
+				local n = stack[#stack]
+				stack[#stack] = nil
+				part[#part + 1] = n
+				for _, e in ipairs(n.edges) do
+					local other = e.a == n and e.b or e.a
+					if inside[other] and not seen[other] then
+						seen[other] = true
+						stack[#stack + 1] = other
+					end
+				end
+			end
+			parts[#parts + 1] = part
+		end
+	end
+	return parts
+end
+
+-- Folds one joined piece of quiet strands into a patch that stands in for it in everything the mat works
+-- out. The same goes one level up: a joined stretch of patches folds into one run, with the patches asleep
+-- inside it. With keep, the strands themselves are only put to sleep: the client goes on drawing them
+-- exactly as they were, and the patch standing in for them is hidden. Without it they're gone for good and
+-- the client gets the patch instead.
+local function FoldOne(self, list, cell, now, keep)
 	local inside, m, cx, cy, cz, nx, ny, nz = {}, 0, 0, 0, 0, 0, 0, 0
 	for _, node in ipairs(list) do
 		inside[node] = true
@@ -480,6 +581,19 @@ function Mat:Fold(list, cell, now, keep)
 	return felt
 end
 
+-- Folds only what a group can stand in for whole: the piece its strands are actually joined into. A group
+-- that has come apart folds its biggest piece and leaves the rest as strands, so a patch never bridges a
+-- break; the remainder forms its own group on a later pass.
+function Mat:Fold(list, cell, now, keep)
+	if #list == 0 then return end
+	local parts = Components(list)
+	local big = parts[1]
+	for i = 2, #parts do
+		if #parts[i] > #big then big = parts[i] end
+	end
+	return FoldOne(self, big, cell, now, keep)
+end
+
 -- What actually holds a strand's share of the body: the strand itself, or the patch it's asleep under.
 -- Nil once it's really gone.
 function Mat.Holder(node)
@@ -531,7 +645,7 @@ function Mat:Bud(felt, dir, now)
 	local pos, normal = self:Walk({ pos = rim, normal = n }, dir)
 	if not pos or self:Crowded(pos, normal) then return end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
-	local node = self:Add(pos, normal)
+	local node = self:Add(pos, normal, nil, nil, felt.dense)
 	self:Link(felt, node, now)
 	return node
 end
@@ -785,9 +899,10 @@ for colony in pairs(EvilFungus.Colonies or {}) do
 	if mat and not mat.woven then mat.woven, mat.wovenCount = {}, 0 end
 	if mat and not mat.settled then mat.settled, mat.felt = {}, {} end
 	if mat and not mat.settledCount then mat.settledCount = table.Count(mat.settled) end
+	if mat and not mat.cellCount then mat.cellCount = table.Count(mat.cells) end
 	if mat and not mat.sleeping then mat.sleeping = 0 end
 	for _, node in pairs(mat and mat.nodes or {}) do
-		if not node.x then Unpack(node) end
+		if not node.nx then Unpack(node) end
 		node.height = node.height or 0
 	end
 end

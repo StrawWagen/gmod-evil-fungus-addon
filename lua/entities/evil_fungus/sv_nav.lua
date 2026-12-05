@@ -25,6 +25,9 @@ local MAX_NODES = 1500
 local EXPANSIONS_PER_TICK = 6
 local SEEDS_NEAR = 8
 local SEEDS_RANDOM = 8
+-- Body a piece cut off from the bulk needs before it's worth letting it look for a way round. Below this it
+-- has nothing left to grow with, so it stays out of the search.
+local CARRY_MASS = 1
 local GOAL_REACH = 80
 local LIFT = 4
 local STALL = 3
@@ -33,7 +36,11 @@ local NEAR = 64
 local MOVED = 256
 local PLAN_DROP = 512
 local LOCK_TIME = 6
-local KEEP_MOVED = 160
+local KEEP_MOVED = 400
+-- A route ending this close to the target still counts as being on it, whether or not the far end can see
+-- the target: a short strafe behind a crate used to throw the whole way round away, since only the line of
+-- sight counted.
+local KEEP_NEAR = 160
 -- A route point only counts as reached when a strand is planted on the point itself. Growth steps in
 -- strides and lands where it lands, so LeapTo puts a node exactly on the point to finish it; merely
 -- being near it no longer counts.
@@ -78,14 +85,17 @@ local WET = bit.bor(CONTENTS_WATER, CONTENTS_SLIME)
 
 -- All fungus on the map shares one budget of steps a tick, so several stuck patches can't stall the server.
 -- It's split evenly between the ones searching, or whichever thought first each tick took the lot and the
--- rest never finished a search.
+-- rest never finished a search. nav_rate multiplies the budget: the search and the feelers both draw from
+-- it, so turning it up finds a route sooner at the cost of more server time per tick.
 hook.Add("Tick", "EvilFungusNav", function()
 	local n = 0
 	for colony in pairs(EvilFungus.Colonies or {}) do
 		if IsValid(colony) and colony.Plan then n = n + 1 end
 	end
-	EvilFungus.NavLeft = EXPANSIONS_PER_TICK
-	EvilFungus.NavShare = math.max(1, math.floor(EXPANSIONS_PER_TICK / math.max(1, n)))
+	local rate = EvilFungus.Setting("nav_rate") or 1
+	local budget = math.max(1, math.floor(EXPANSIONS_PER_TICK * rate + 0.5))
+	EvilFungus.NavLeft = budget
+	EvilFungus.NavShare = math.max(1, math.floor(budget / math.max(1, n)))
 end)
 
 local function Key(pos, normal)
@@ -140,13 +150,15 @@ end
 
 -- Where on the mat to start feeling from: the bit already nearest, which is where greed got stuck, and a
 -- scattering from the rest, since the way round often starts somewhere else entirely.
--- The part of the mat the body can actually get to: everything joined by strands to wherever most of the
--- mass is. Bits that got cut off (burnt through, blown apart, settled away) are still lying around and still
--- count as mat, but nothing can flow out to them, so they can't grow, pay for anything, or carry a route on.
+-- The strands a search may start from: everything joined by strands to wherever most of the mass is, plus
+-- any other piece still carrying body of its own. The biggest piece is the body proper, the only thing flow
+-- can reach, but a lobe cut off from it (burnt through, blown apart, settled away) keeps whatever body it
+-- had, can grow with that, and is often the very bit left nearest the target, so it gets to look for a way
+-- round too. Pieces with no body left still count as mat, but can't grow, pay for anything, or carry a route.
 -- Worked out once per decision and reused.
 function ENT:Connected(now)
 	if self.BodySet and self.BodySetAt == now then return self.BodySet end
-	local label, best, bestMass = {}, nil, -1
+	local label, best, bestMass, live = {}, nil, -1, {}
 	for _, node in pairs(self.Mat.nodes) do
 		if not label[node] then
 			local part, mass, stack = {}, 0, { node }
@@ -165,13 +177,23 @@ function ENT:Connected(now)
 				end
 			end
 			if mass > bestMass then best, bestMass = part, mass end
+			if mass >= CARRY_MASS then live[#live + 1] = part end
 		end
 	end
-	self.BodySet, self.BodySetAt = best or {}, now
-	return self.BodySet
+	local body = {}
+	for n in pairs(best or {}) do body[n] = true end
+	for _, part in ipairs(live) do
+		if part ~= best then
+			for n in pairs(part) do body[n] = true end
+		end
+	end
+	self.BodySet, self.BodySetAt = body, now
+	return body
 end
 
--- The strand of the body nearest a spot, for steering the body at.
+-- The strand of the body nearest a spot, for steering the body at. Anything joined to the body counts, a bare
+-- front tip included: the piece feeds it, so where it lies is where the body is heading, and refusing it sends
+-- the body all the way back to whatever last held mass.
 local function BodyNearest(mat, body, pos)
 	local node = mat:Nearest(pos, 96, function(n) return body[n] and not n.air end)
 	if node then return node end
@@ -191,6 +213,9 @@ end
 local function Seeds(body, target)
 	local near, pool = {}, {}
 	local function Consider(node)
+		-- A bare strand still seeds a search: it is joined to the body, so it can be fed from the rest, and a
+		-- path of bare strands is a path. Only pieces with no body anywhere are left out, and those never get
+		-- here -- they aren't in the body set.
 		pool[#pool + 1] = node
 		local d2 = node.pos:DistToSqr(target)
 		if #near < SEEDS_NEAR or d2 < near[#near].d2 then
@@ -399,7 +424,7 @@ function ENT:StepPlan(now)
 			-- search already filled in and gave up on. Only when there's no edge left at all (everything
 			-- reachable looked at) does plain nearest stand.
 			local c = Frontier(heap) or plan.closest
-			local have = self:Closest(target, true)
+			local have = self:Closest(target)
 			if c and c.from and have and c.h < have.pos:Distance(target) - PARTIAL_GAIN then
 				return self:FinishPlan(c, now, true)
 			end
@@ -478,7 +503,7 @@ function ENT:LeapTo(p, now)
 		-- On the crease first, so the strand follows the solid round the bend instead of cutting the corner.
 		-- The crease strand is new and has no body of its own yet, so the strand the reach starts from pays
 		-- for both plants; it has to be able to afford both before the first one goes down.
-		if from.m < self:GrowCost() * 2 then return end
+		if from.m < self:GrowCost(from.dense) * 2 then return end
 		local crease = self:Leap(from, c.pos, c.normal, now)
 		if not crease then return end
 		body[crease] = true
@@ -502,13 +527,14 @@ function ENT:RoutePoint(now)
 	if not route then return end
 	local points = route.points
 	if target:DistToSqr(route.for_) > KEEP_MOVED * KEEP_MOVED then
-		-- Moved a little and still in plain view of where the route comes out: the route still does.
-		-- Otherwise, if where it comes out is still well nearer the target than anything the mat has, it's
-		-- still worth finishing: throwing it away and searching again from the stuck front only finds the same
-		-- way out, or a worse one, and a partial route never had the target in view in the first place.
+		-- Moved and still in plain view of where the route comes out, or the route now comes out right on top
+		-- of it: the route still does. Otherwise, if where it comes out is still well nearer the target than
+		-- anything the mat has, it's still worth finishing: throwing it away and searching again from the stuck
+		-- front only finds the same way out, or a worse one, and a partial route never had the target in view
+		-- in the first place.
 		local last = points[#points]
-		local have = self:Closest(target, true)
-		if target:DistToSqr(route.for_) < MOVED * MOVED and Clear(last.pos, last.normal, target) then
+		local have = self:Closest(target)
+		if Clear(last.pos, last.normal, target) or last.pos:DistToSqr(target) < KEEP_NEAR * KEEP_NEAR then
 			route.for_ = Vector(target.x, target.y, target.z)
 		elseif have and last.pos:Distance(target) < have.pos:Distance(target) - PARTIAL_GAIN then
 			route.for_, route.partial = Vector(target.x, target.y, target.z), true
@@ -615,7 +641,7 @@ function ENT:Navigate(goal, now)
 	-- The search and the probes each have their own setting; either one on is enough to go looking for a way
 	-- round. With the search off, being stuck goes straight to the probes.
 	local searching, probing = EvilFungus.Setting("pathfinding") > 0, EvilFungus.Setting("nav_probes") > 0
-	if not target or self.Tending or (self.Hunting and (self.Tunnel or 0) > 0) or EvilFungus.Setting("hurtilizer") > 0
+	if not target or self.Tending or (self.Hunting and (self.Tunnel or 0) > 0)
 		or not searching and not probing then
 		self.Plan, self.NavAt, self.NavSince, self.NavKey = nil, nil, nil, nil
 		self:DropRoute()
@@ -720,7 +746,7 @@ function ENT:StepProbes(now)
 			end
 		end
 		if not probe or plan.expanded >= PROBE_BUDGET then
-			local c, have = plan.closest, self:Closest(target, true)
+			local c, have = plan.closest, self:Closest(target)
 			if c and c.from and have and c.h < have.pos:Distance(target) - PARTIAL_GAIN then
 				return self:FinishPlan(c, now, true)
 			end

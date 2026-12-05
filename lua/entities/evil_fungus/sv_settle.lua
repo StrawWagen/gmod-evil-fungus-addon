@@ -1,7 +1,11 @@
 local Mat = EvilFungus.Mat
 
-local FOLD_INTERVAL = { 2, 0.5 }
-local FOLDS = { 12, 128 }
+-- Settled mat is always on now that it's proved out; the setting that used to switch it off is gone. Kept as
+-- a plain switch so it can be made optional again without digging the gate back out of the fold loop.
+local SETTLE = true
+
+local FOLD_INTERVAL = 2
+local FOLDS = 12
 local AGE = 30
 local GROW_MASS = 1
 local WAKE_RADIUS = 128
@@ -16,10 +20,15 @@ local DRAWN = 4
 -- Around the stretch of route being grown along. A route that starts on (or runs over) settled mat can't
 -- be grown along or counted as reached, since the patches cover the spots the points sit on.
 local ROUTE_WAKE = 64
+-- The point the mat is aiming at, which while hunting is the lead position. Settled mat around it has to open:
+-- the goal can be sitting on a patch that covers the only strands leading that way, and a locked patch cannot
+-- branch out toward a target predicted past the front. Wider than a body by the patch half, so a patch whose
+-- rim is short of the aim still opens.
+local TARGET_WAKE = 160
 -- Settled patches in a straight line on the same flat surface merge into runs of up to this many, and at
--- most so many runs are made a pass.
+-- most this many runs are made a pass.
 local RUN_MAX = 8
-local RUNS = { 8, 64 }
+local RUNS = 8
 local RUN_FLAT = 12
 local RUN_FACING = 0.95
 -- Only so many settled patches are looked at for merging in one pass; the cursor carries on next pass.
@@ -46,6 +55,7 @@ function ENT:Stirring()
 		end
 		if route.from and not route.from.dead then list[#list + 1] = { route.from.pos, ROUTE_WAKE } end
 	end
+	if self.Target then list[#list + 1] = { self.Target, TARGET_WAKE } end
 	return list
 end
 
@@ -80,11 +90,10 @@ local function Flat(list)
 end
 
 function ENT:Settling(now)
-	local hurt = EvilFungus.Setting("hurtilizer")
-	if hurt <= 0 and EvilFungus.Setting("settle") <= 0 then return end
+	if not SETTLE then return end
 	if now < (self.NextFold or 0) then return end
-	self.NextFold = now + Lerp(hurt, FOLD_INTERVAL[1], FOLD_INTERVAL[2])
-	local age, most = AGE * (1 - hurt), math.Round(Lerp(hurt, FOLDS[1], FOLDS[2]))
+	self.NextFold = now + FOLD_INTERVAL
+	local age, most = AGE, FOLDS
 	local mat = self.Mat
 	local groups, blocked = {}, {}
 	for _, node in pairs(mat.nodes) do
@@ -129,18 +138,22 @@ function ENT:Settling(now)
 		end
 	end
 	if folds > 0 then self.GoalStale = true end
-	self:Merging(now, stirring, age, math.Round(Lerp(hurt, RUNS[1], RUNS[2])))
+	self:Merging(now, stirring, age, RUNS)
 end
 
 local function GridKey(bucket, c)
 	return ((c[1] + 512) * 1048576 + (c[2] + 512) * 1024 + (c[3] + 512)) * 8 + bucket
 end
 
-local function Lined(a, b)
-	return a.normal:Dot(b.normal) > RUN_FACING and math.abs((b.pos - a.pos):Dot(a.normal)) <= RUN_FLAT and Mat.Reaches(a, b)
+-- Patches only run together where the mat has already linked them: a clear straight line across a gap is
+-- not a join, and a run folded over one becomes a single vertex joining both sides of the gap in the graph.
+local function Lined(mat, a, b)
+	return a.normal:Dot(b.normal) > RUN_FACING and math.abs((b.pos - a.pos):Dot(a.normal)) <= RUN_FLAT
+		and mat:Linked(a, b) and Mat.Reaches(a, b)
 end
 
--- Straight runs of settled patches, side by side on the same flat face, fold into one run each.
+-- Straight runs of settled patches the mat has linked, side by side on the same flat face, fold into one
+-- run each.
 function ENT:Merging(now, stirring, age, most)
 	local mat = self.Mat
 	local at, grid = {}, {}
@@ -198,17 +211,17 @@ function ENT:Merging(now, stirring, age, most)
 			if not used[node] and (along[1] == axis or along[2] == axis) then
 				local prev = Next(node, axis, -1)
 				-- Only start from the front end of a line, so each line is taken in one go.
-				if not (prev and not used[prev] and Lined(prev, node)) then
+				if not (prev and not used[prev] and Lined(mat, prev, node)) then
 					local run, last = { node }, node
 					while #run < RUN_MAX do
 						local nxt = Next(last, axis, 1)
-						if not nxt or used[nxt] or not Lined(last, nxt) then break end
+						if not nxt or used[nxt] or not Lined(mat, last, nxt) then break end
 						run[#run + 1], last = nxt, nxt
 					end
 					if #run >= 2 then
 						for _, p in ipairs(run) do used[p] = true end
 						local merged = mat:Fold(run, node.felt, now, true)
-						merged.run = true
+						if merged then merged.run = true end
 						made = made + 1
 						if made >= most then
 							self.GoalStale, self.MergeAt = true, cursor

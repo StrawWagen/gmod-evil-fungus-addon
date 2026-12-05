@@ -17,13 +17,41 @@ local SPREAD = 0.8
 local SPREAD_MASS = 0.2
 local GROW_MASS = 1
 local GROW_COST = 0.1
+-- What a strand must hold over and above the plant price to put another one out, so it can plant again straight
+-- away instead of draining to the floor and waiting for a full unit of flow to crawl back in.
+local PLANT_RESERVE = 0.1
+-- A dense strand is the thick kind the mat hardens into structure. Putting one down costs more body than a plain
+-- strand. The cap is code, not a setting, and sits under CAP so a strand can always afford one outright with
+-- something left over -- otherwise a high growth-cost setting could price dense strands out of reach entirely.
+local DENSE_GROW_COST = 0.2
+local DENSE_COST_MAX = CAP - 0.5
 local MIN_BODY = 8
+-- Leftover cleanup is a mat-wide sweep, and it will happily eat strands a colony that small still needs to
+-- reach and regrow with. Once the body is down to a handful it stops, same as at nothing, until there's body again.
+local LEFTOVER_BODY = 10
 local REACH_RATE = 2.5
 local SPREAD_RATE = 3
 local REACH_JITTER = 0.7
 local ROUTE_JITTER = 0.4
 local SEED_RING = 8
 local DECIDE_INTERVAL = 0.25
+-- How long the goal can sit in one spot before whatever holds it has to be worth aiming at, and how far it can
+-- wander and still count as sitting in one spot -- the merge reach, since strands that close are one clump. A
+-- strand climbing through open air starts at no body and is only fed once it's on a surface, so it gets longer
+-- than the rest.
+local GOAL_GRACE = 0.2
+local GOAL_SAME = 28
+local AIR_GRACE = 3
+-- A strand that has just been fed is not bare for good, and the flat grace is far shorter than it takes body to
+-- crawl out along a long mat. Both of those buy the goal time before it is judged a scrap; the goal only moves on
+-- once nothing on the mat can reach the strand at all.
+local FED_HOLD = 0.5
+-- How far from a spot to look for a strand the body can feed before falling back to the whole mat.
+local FEED_SCAN = 96
+-- A goal parked on settled mat wakes its own patch rather than waiting for the rouse pass to hear something stir
+-- near it, so this only stops a patch that refuses to wake (nothing of it left in the cell lookup) being asked
+-- again every tick.
+local DEMERGE_HOLD = 0.5
 local COST_WINDOW = 1
 local WANDER_TIME = { 8, 16 }
 local WANDER_RANGE = 700
@@ -31,6 +59,9 @@ local WANDER_TRIES = 6
 local PATROL_CHANCE = 0.3
 local PATROL_NODES = 40
 local ARRIVE = 32
+-- How long it waits before taking the next spot after reaching one, so a target picked where it already stands
+-- isn't re-traced every tick.
+local RELENTLESS_STEP = 1
 local REST_TIME = { 2, 5 }
 local LOSE_TIME = 8
 local NEAR_GOAL = 96
@@ -48,10 +79,6 @@ local WEAVE_MAX = 30
 local WEAVE_BUDGET = 240
 local DEBT_CAP = 3
 local SPROUTS_PER_TICK = 48
-local OVERGROW_EXTRA = 48
-local BUD_TRIES = 8
-local OVERGROW_SPINS = 400
-local OVERGROW_CAP = 5000
 local FLOW_SUBSTEPS = 4
 local MIN_DECIDE = 0.08
 local SPORE_BODY = 80
@@ -60,6 +87,8 @@ local SPORE_EVERY = 45
 local SPORE_RANGE = 1200
 local SPORE_CLEAR = 300
 local SPORE_TRIES = 4
+-- How close a strand has to be to the point the spore leaves from to be the one it came out of.
+local SPORE_SOURCE = 64
 local MAX_COLONIES = 16
 local FLEE = 4
 local BURN_COST = 1e6
@@ -88,7 +117,7 @@ local PRESENCE_REACH = 320
 
 -- However fast it's told to run, the whole map only lays so many strands a tick.
 hook.Add("Tick", "EvilFungusSprouts", function()
-	EvilFungus.SproutsLeft = SPROUTS_PER_TICK + math.ceil(EvilFungus.Setting("hurtilizer") * OVERGROW_EXTRA)
+	EvilFungus.SproutsLeft = SPROUTS_PER_TICK
 end)
 
 -- Every strand on the map, all fungus together, since it's all one fungus.
@@ -144,6 +173,8 @@ function ENT:Initialize()
 	local now = CurTime()
 	self.Mind = self.Mind or EvilFungus.NewMind()
 	local mat = EvilFungus.NewMat()
+	-- A patch grown from a dense spore stays dense: every strand it puts out is dense from the moment it's added.
+	if self.DenseAll then mat.dense = true end
 	self.Mat = mat
 
 	local up = self.SpawnUp or vector_up
@@ -164,6 +195,7 @@ function ENT:Initialize()
 	self.Parts, self.Bias, self.ReachTurn = {}, {}, 0
 	self.NextDecide = 0
 	self.TargetUntil = 0
+	self.NextMove = 0
 	self.Claimed = {}
 	self.Costs, self.CostReport, self.CostSince = {}, {}, now
 	self:InitFeel()
@@ -251,13 +283,18 @@ end
 
 local function Behind(node, x, y, z)
 	if node.air then return false end
-	local nx, ny, nz = node.normal:Unpack()
-	return (node.x - x) * nx + (node.y - y) * ny + (node.z - z) * nz > BEHIND_MARGIN
+	return (node.x - x) * node.nx + (node.y - y) * node.ny + (node.z - z) * node.nz > BEHIND_MARGIN
 end
 
+-- The strand nearest a point. sided discounts strands whose face looks away, so the body goes for the front
+-- of something rather than the far side of it. Distance is the only thing that counts: body in a strand says
+-- nothing about whether it's worth aiming at, and a bare path is still the shortest way there.
 function ENT:Closest(pos, sided)
 	local px, py, pz = pos:Unpack()
-	local node = self.Mat:Nearest(pos, NEAR_GOAL, sided and function(n) return not Behind(n, px, py, pz) end or nil)
+	local function ok(n)
+		return not sided or not Behind(n, px, py, pz)
+	end
+	local node = self.Mat:Nearest(pos, NEAR_GOAL, ok)
 	if node then return node end
 	local bestD2 = math.huge
 	for _, n in pairs(self.Mat.nodes) do
@@ -266,6 +303,187 @@ function ENT:Closest(pos, sided)
 		if sided and Behind(n, px, py, pz) then d2 = d2 * BEHIND end
 		if d2 < bestD2 then node, bestD2 = n, d2 end
 	end
+	return node
+end
+
+-- The goal is kept honest here as the mat changes underfoot: a strand cut loose from the body, too thin to plant
+-- from, or a settled patch standing where its strands should be is judged here, not left for growth to trip over.
+-- What a strand costs the body to crawl along: thicker strands are cheaper, heat and fire make one dearer. The
+-- flow field and the search for where the body is coming from both measure distance this way, so they agree.
+local function EdgeCost(mat, e, now)
+	if e.a.burn or e.b.burn then return BURN_COST end
+	local heat = math.max(e.a.heat or 0, e.b.heat or 0)
+	return e.len / mat:Conductance(e, now) * (1 + heat * HEAT_COST)
+end
+
+-- Whether body on the mat can crawl out to a strand at all: a shortest-path search runs out from it over the same
+-- cost the flow field uses and stops at the first piece actually carrying body. The first answer is whether the
+-- strand's own lobe can reach it; flow is split per target, so another lobe's body will not come this way however
+-- close it looks on the graph, and the second answer says whether anything at all can.
+function ENT:Reachable(node, now, lobe)
+	now = now or CurTime()
+	local mat, lobeOf = self.Mat, self.LobeOf
+	local mine, anywhere = false, false
+	mat:Distances({ [node] = 0 },
+		function(e) return EdgeCost(mat, e, now) end, nil,
+		function(n)
+			if n == node or not mat.full[n] or n.dead then return false end
+			anywhere = true
+			if not lobe or (lobeOf and lobeOf[n] == lobe) then
+				mine = true
+				return true
+			end
+			return false
+		end)
+	return mine, anywhere
+end
+
+-- What a strand must hold before it can plant from it: the price of the strand, plus a sliver left over. Growing
+-- off a dense strand costs more than off a plain one, so the price is the real gate.
+function ENT:CanPlant(node)
+	return node.m > self:GrowCost(node.dense) + PLANT_RESERVE
+end
+
+-- Can plant, and isn't in a state growth can't start from. The one rule the frontier scan and the goal share.
+function ENT:Frontier(node)
+	return self:CanPlant(node) and not node.burn and not node.heat
+end
+
+-- A settled patch (or a run of them) stands in for a clump of strands that no longer exist. Growing off one is a
+-- trace from its rim that crowding mostly refuses, and it only splits back into real strands when something stirs
+-- near it -- which a goal sitting on it never does. So the goal wakes its own patch: the same Wake the rouse pass
+-- uses, just heard straight away. A run splits into patches first and those into strands, so it takes two passes.
+function ENT:Demerge(node, now)
+	local mat = self.Mat
+	if not node or node.dead or not node.felt then return false end
+	if now - (self.DemergeAt or -math.huge) < DEMERGE_HOLD then return false end
+	self.DemergeAt = now
+	if not next(mat.settled) then return false end
+	local woke
+	for _ = 1, 2 do
+		if not mat:Wake(node.pos, Mat.FELT, now) then break end
+		woke = true
+	end
+	if not woke then return false end
+	self.GoalStale = true
+	return true
+end
+
+-- The nearest strand that can actually put out a new one. It is ranked by closeness to the target, not to the
+-- strand the goal was left on: when the body has no choice but to plant from wherever the mass is, the strand
+-- nearest the prey is the one that saves the most travel, while ranking from the old goal drags the pick back the
+-- way the body just came. Given a lobe, only that lobe's strands are considered: a strand in another lobe is
+-- fed by a different target's share of the flow, so hopping onto it hands the goal to someone else's route.
+function ENT:GrowFrom(node, now, lobe)
+	local body = now and self:Connected(now)
+	local lobeOf = self.LobeOf
+	local best, bestD2, spare, spareD2, near, nearD2
+	local px, py, pz = (self.Target or node.pos):Unpack()
+	for other in pairs(self.Mat.full) do
+		if other ~= node and self:CanPlant(other) and not other.dead and not other.burn and not other.heat then
+			local dx, dy, dz = other.x - px, other.y - py, other.z - pz
+			local d2 = dx * dx + dy * dy + dz * dz
+			if not spareD2 or d2 < spareD2 then spare, spareD2 = other, d2 end
+			if body and body[other] then
+				if not bestD2 or d2 < bestD2 then best, bestD2 = other, d2 end
+				if lobe and lobeOf and lobeOf[other] == lobe and (not nearD2 or d2 < nearD2) then
+					near, nearD2 = other, d2
+				end
+			end
+		end
+	end
+	if lobe and lobeOf then return near end
+	return best or spare
+end
+
+-- Whether the body can feed a strand at all. Everything joined by strands to a piece still carrying body counts,
+-- a bare front tip included, since the piece sends mass out to it. A scrap cut loose from the mat keeps whatever
+-- body it had, plants a few strands of its own and starves: nothing behind it ever sends more.
+function ENT:Feedable(node, now)
+	if not node or node.dead then return false end
+	return self:Connected(now)[node] == true
+end
+
+-- The strand nearest a spot that the body can feed, preferring the face turned toward the target. Distance alone
+-- picks scraps cut off from the mat, and a goal parked on one looks like it is on its way for a moment and then
+-- goes nowhere while strands that do have body to spare sit unfelt.
+function ENT:FeedNear(pos, now, sided)
+	local body = self:Connected(now)
+	local px, py, pz = pos:Unpack()
+	local function Front(n) return not sided or not Behind(n, px, py, pz) end
+	local node = self.Mat:Nearest(pos, FEED_SCAN, function(n) return body[n] and not n.air and Front(n) end)
+	if node then return node end
+	local best, bestD2 = nil, math.huge
+	for n in pairs(body) do
+		if not n.air and not n.dead and Front(n) then
+			local d2 = n.pos:DistToSqr(pos)
+			if d2 < bestD2 then best, bestD2 = n, d2 end
+		end
+	end
+	return best
+end
+
+-- A strand the goal has been sitting on for its grace that can't put out another strand -- a lone point, or
+-- too thin to grow from -- sends the goal to the nearest strand that can grow instead, and is only dropped when
+-- there is no such strand anywhere. Only run while hunting: on the hunt the goal is pinned to whatever is nearest
+-- the prey and can end up parked on a scrap, where roaming just picks its own way on and the mat needs every
+-- strand it has standing. The wait is stamped on the strand, but carries over to the next one when the goal only
+-- steps to a neighbour: the colony picks among the strands in one tangled clump from tick to tick, and a fresh
+-- wait on every hop is what let a bare scrap sit there for good. Returns the strand the goal should hold.
+function ENT:Leftover(node, now)
+	if not node then
+		self.GoalAt, self.GoalSince = nil, nil
+		return nil
+	end
+	-- Nothing left to lose and nothing to regrow with: once the body is down to a handful the cleanup only eats the
+	-- mat itself, so it stops until there's body again. The stamp is cleared so the wait starts fresh when it does.
+	if self.Body <= LEFTOVER_BODY then
+		node.sat = nil
+		return node
+	end
+	if not node.sat then
+		local at, since = self.GoalAt, self.GoalSince
+		node.sat = at and since and at:DistToSqr(node.pos) <= GOAL_SAME * GOAL_SAME and since or now
+	end
+	self.GoalAt, self.GoalSince = node.pos, node.sat
+	-- Air isn't judged as quickly as the rest: a strand still climbing toward the target is a new node every step,
+	-- so it keeps moving and never builds up here, while one that's stopped where nothing can reach goes once the
+	-- longer grace is up.
+	if now - node.sat <= (node.air and AIR_GRACE or GOAL_GRACE) then return node end
+	if #node.edges == 0 or not self:CanPlant(node) then
+		-- Settled mat is the scrappiest kind of holder: no live strands under it to grow from at all. Split it here
+		-- and let the next pick find the strands it turns into, instead of waiting for something to walk past.
+		if self:Demerge(node, now) then
+			self.GoalAt, self.GoalSince = nil, nil
+			return nil
+		end
+		-- Nothing here to grow from, but the strand is still the fungus's own: while body in its own part of the mat
+		-- can still reach it, the goal field is what pulls that mass here, so the pick stays put and growth resumes
+		-- the moment the body arrives. Another lobe's body does not count: flow is split per target, so mass sitting
+		-- in a different lobe's basin is never coming this way however close it looks on the graph.
+		local lobe = self.LobeOf and self.LobeOf[node]
+		local mine, anywhere = self:Reachable(node, now, lobe)
+		if mine then return node end
+		if now - (node.fed or -math.huge) < FED_HOLD then return node end
+		-- Only a strand of its own lobe is a fair jump: another lobe's strand is fed by that target's share of
+		-- the flow, so hopping onto it would hand the goal to someone else's route.
+		local grow = self:GrowFrom(node, now, lobe)
+		if grow then
+			self.GoalAt, self.GoalSince = nil, nil
+			self.GoalStale = true
+			return grow
+		end
+		-- Nothing of its own can grow or reach it. A strand another lobe can reach stays as it is: it may be the
+		-- bridge that lobe's route runs over, and pulling it out would cut that route. Only a strand nothing on
+		-- the mat can reach at all goes.
+		if anywhere then return node end
+		self.Mat:Remove(node)
+		self.GoalAt, self.GoalSince = nil, nil
+		self.GoalStale = true
+		return nil
+	end
+	node.sat = nil
+	self.GoalAt, self.GoalSince = nil, nil
 	return node
 end
 
@@ -415,6 +633,8 @@ function ENT:Decide(now)
 	if next(self.Mat.air) and now - (self.TunnelAt or -math.huge) > AIR_HOLD then self:Retract() end
 
 	local prey, node = self.Prey, self.PreyNode
+	-- Only ever chase or wander: nothing that would otherwise hold it still.
+	local relentless = EvilFungus.Relentless()
 	local memory = LOSE_TIME * math.max(0.25, EvilFungus.Setting("aggression")) / EvilFungus.TimeScale()
 	local known = IsValid(prey) and (self:Touches(prey) or self.Smelled == prey)
 	local still = IsValid(prey) and node and not node.dead and self:Perceivable(prey, known)
@@ -422,6 +642,9 @@ function ENT:Decide(now)
 	if still and not self.Hunting and prey:IsPlayer() then self.Mind:Watch(prey, "outrun", 1) end
 	if not self.Hunting then
 		self.Prey, self.PreyNode, self.PreyFrom, self.Eating = nil, nil, nil, nil
+	end
+	if relentless then
+		self.Eating, self.Resting, self.Carrion = nil, false, nil
 	end
 	for ent, t in pairs(self.Threads) do
 		if now - t.at >= memory or t.node.dead or not self:Perceivable(ent, t.smelled) then self.Threads[ent] = nil end
@@ -435,19 +658,29 @@ function ENT:Decide(now)
 	end
 
 	local goal
-	self.Tending = not self.Hunting and self:Patient() or nil
+	self.Tending = not self.Hunting and not relentless and self:Patient() or nil
 	if self.Hunting then
 		self.Target = known and self:Lead(prey, now) or self.PreyFrom or node.pos
-		goal = self:Closest(self.Target, true) or node
+		-- Nearest to the prey, but only among strands the body is joined to: a scrap cut off from the mat can lie
+		-- nearer without ever being fed, so aiming at it makes no progress and the cross sits there.
+		local nearest = function()
+			return self:FeedNear(self.Target, now, true) or self:Closest(self.Target, true) or node
+		end
+		goal = self:Around(nearest(), now)
+		-- A strand on the body can still be too thin to plant from, and the hunt pins the goal to whatever is
+		-- nearest the prey, so Leftover has the last word: it steps off a starved tip onto the nearest strand
+		-- that can actually grow. It answers none only when it culls the strand or splits a settled patch into
+		-- real ones, and then the pick is made again.
+		goal = self:Leftover(goal, now) or nearest()
+		-- After Leftover, so it names the strand the goal ends up on and not the one it was moved off.
 		self.PreyNode = goal
-		goal = self:Around(goal, now)
 	elseif self.Tending then
 		goal = self.Tending.nest
 		self.Target, self.Waypoint = goal.pos, nil
 		self.GoalStale = true
 	else
 		local was = self.Carrion
-		local body = not self.Limit and self:Scavenge(now)
+		local body = not relentless and not self.Limit and self:Scavenge(now)
 		if body then
 			local pos = body:GetPos()
 			if body ~= was or not self.Target or self.Target:DistToSqr(pos) > ARRIVE * ARRIVE then self.GoalStale = true end
@@ -457,14 +690,24 @@ function ENT:Decide(now)
 			self.Target, self.Lure, self.Resting, self.GoalStale = self.Lure, nil, false, true
 			self.TargetUntil = now + math.Rand(WANDER_TIME[1], WANDER_TIME[2])
 		end
-		if not self.Target or now >= self.TargetUntil then self:PickTarget(now) end
+		-- Relentless never lets it settle: once the goal is reached, it picks the next spot, a beat later so a
+		-- failed pick does not re-trace every tick.
+		local arrived = relentless and self.Target and self.Goal
+			and self.Goal.pos:Distance(self.Target) < ARRIVE and now >= self.NextMove
+		if not self.Target or now >= self.TargetUntil or arrived then
+			self:PickTarget(now)
+			self.NextMove = now + RELENTLESS_STEP
+		end
 		goal = self.Goal
-		if self.GoalStale or not goal or goal.dead then
-			goal = self:Closest(self.Target, true)
+		-- A goal left on a piece that has since drained or been cut loose can never be fed again, so it is re-picked
+		-- even when nothing else has marked it stale.
+		if self.GoalStale or not goal or goal.dead or not self:Feedable(goal, now) then
+			goal = self:FeedNear(self.Target, now, true) or self:Closest(self.Target, true)
 			self.GoalStale = false
 		end
 		goal = self:Around(goal, now)
-		if not body and not self.Resting and goal.m > GROW_MASS and goal.pos:Distance(self.Target) < ARRIVE then
+		if not body and not relentless and not self.Resting and goal
+			and goal.m > GROW_MASS and goal.pos:Distance(self.Target) < ARRIVE then
 			self.Resting = true
 			self.TargetUntil = math.min(self.TargetUntil, now + math.Rand(REST_TIME[1], REST_TIME[2]))
 		end
@@ -478,11 +721,7 @@ function ENT:Decide(now)
 	local mat = self.Mat
 	local left, reached = 0, {}
 	for _ in pairs(mat.full) do left = left + 1 end
-	self.Dist = mat:Distances(sources, function(e)
-		if e.a.burn or e.b.burn then return BURN_COST end
-		local heat = math.max(e.a.heat or 0, e.b.heat or 0)
-		return e.len / mat:Conductance(e, now) * (1 + heat * HEAT_COST)
-	end, nil,
+	self.Dist = mat:Distances(sources, function(e) return EdgeCost(mat, e, now) end, nil,
 		function(node)
 			if not mat.full[node] or reached[node] then return false end
 			reached[node] = true
@@ -506,7 +745,7 @@ function ENT:Errands()
 			if goal then list[#list + 1] = { key = ent, goal = goal, target = target, want = WANT.felt } end
 		end
 	end
-	if self.Hunting then
+	if self.Hunting and not EvilFungus.Relentless() then
 		local s = self:Patient()
 		if s then list[#list + 1] = { key = s.rag, goal = s.nest, want = WANT.nest } end
 	end
@@ -515,7 +754,8 @@ function ENT:Errands()
 end
 
 function ENT:Lobes(goal, want)
-	local list = { { key = "main", goal = goal, want = want } }
+	local list = {}
+	if goal then list[1] = { key = "main", goal = goal, want = want } end
 	local cap = math.min(math.floor(EvilFungus.Setting("split")), math.floor(self.Body / LOBE_BODY))
 	if cap > 1 then
 		for _, lobe in ipairs(self:Errands()) do
@@ -527,11 +767,12 @@ function ENT:Lobes(goal, want)
 	local sources, owner = {}, {}
 	for _, lobe in ipairs(list) do
 		local start = -(self.Bias[lobe.key] or 0)
-		if not sources[lobe.goal] or start < sources[lobe.goal] then
+		if lobe.goal and (not sources[lobe.goal] or start < sources[lobe.goal]) then
 			sources[lobe.goal], owner[lobe.goal] = start, lobe
 		end
 	end
 	self.Sources = sources
+	self.LobeOf = owner
 	return sources, owner
 end
 
@@ -610,6 +851,7 @@ function ENT:Flow(dt, now, rate)
 					local other = e.a == node and e.b or e.a
 					if (other.burn and 2 or other.heat or 0) < heat and not other.asleep then
 						SetMass(mat, other, other.m + q)
+						other.fed = now
 						m = m - q
 					end
 				end
@@ -622,12 +864,14 @@ function ENT:Flow(dt, now, rate)
 				local e = edges[j]
 				local other = e.a == node and e.b or e.a
 				local od = dist[other]
-				if od and od < d and other.m < CAP and not other.burn and not other.heat and not other.asleep then d, down, to = od, e, other end
+				if od and od < d and other.m < CAP and not other.burn and not other.heat and not other.asleep then
+					d, down, to = od, e, other end
 			end
 			if down then
 				local q = m * math.min(0.9, rate * Conductance(mat, down, now) / down.len * dt)
 				m = m - q
 				SetMass(mat, to, to.m + q)
+				to.fed = now
 				Thicken(mat, down, q, now)
 			end
 			if m > SPREAD_MASS then
@@ -639,6 +883,7 @@ function ENT:Flow(dt, now, rate)
 						local q = (m - om) * spread
 						m = m - q
 						SetMass(mat, other, om + q)
+						other.fed = now
 					end
 				end
 			end
@@ -649,6 +894,7 @@ end
 
 function ENT:Slump(dt)
 	local mat = self.Mat
+	local now = CurTime()
 	local n = 0
 	for node in pairs(mat.full) do
 		n = n + 1
@@ -676,10 +922,6 @@ function ENT:Slump(dt)
 	end
 end
 
-local function Frontier(node)
-	return node.m > GROW_MASS and not node.burn and not node.heat
-end
-
 -- The newest catch still within reach of rescue. The body goes and sits with it.
 function ENT:Patient()
 	local best
@@ -693,23 +935,34 @@ function ENT:Patient()
 	return best
 end
 
-function ENT:Sprout(from, dir, now, spacing, payer, rise, catch)
+-- One plant off a strand. opts holds everything that varies between calls:
+--   now      the clock it's planted at
+--   spacing  step length for the walk, when it isn't the mat's own
+--   payer    the strand that pays, when it isn't the one growing
+--   rise     climb off the surface instead of growing along it
+--   catch    ragdoll to weave the new strand onto
+--   through  body set a route may grow over its own leftovers with
+function ENT:Sprout(from, dir, opts)
+	local now = opts.now
 	if from.burn or from.heat then return end
-	payer = payer or from
-	local cost = EvilFungus.Setting("hurtilizer") > 0 and 0 or GROW_COST * EvilFungus.Setting("grow_cost")
+	local payer = opts.payer or from
+	local cost = self:GrowCost(from.dense)
 	if payer.m < cost or (EvilFungus.SproutsLeft or 1) <= 0 then return end
 	EvilFungus.SproutsLeft = (EvilFungus.SproutsLeft or 1) - 1
 	local node
-	if rise then
+	if opts.rise then
 		node = self.Mat:Rise(from, dir, now)
 	elseif from.felt then
 		node = self.Mat:Bud(from, dir, now)
+		-- A refused trace off a patch is usually the patch standing where the strands should be: wake it so the
+		-- growth actually has strands to come out of on the next try.
+		if not node then self:Demerge(from, now) end
 	else
-		node = self.Mat:Grow(from, dir, now, spacing)
+		node = self.Mat:Grow(from, dir, now, opts.spacing, opts.through)
 	end
 	if not node then return end
 	if cost > 0 then self.Mat:SetMass(payer, payer.m - cost) end
-	if catch then self.Mat:Weave(node, catch) end
+	if opts.catch then self.Mat:Weave(node, opts.catch) end
 	local goal, target = self.Goal, self.Waypoint or self.Target
 	if not self.Hunting and goal and target and node.pos:DistToSqr(target) < goal.pos:DistToSqr(target) then
 		self.Goal = node
@@ -718,9 +971,11 @@ function ENT:Sprout(from, dir, now, spacing, payer, rise, catch)
 	return node
 end
 
--- What one plant costs in body. Zero when hurtilizer is on, which makes the mat grow free.
-function ENT:GrowCost()
-	return EvilFungus.Setting("hurtilizer") > 0 and 0 or GROW_COST * EvilFungus.Setting("grow_cost")
+-- What one plant costs in body. A dense strand costs DENSE_GROW_COST instead, up to DENSE_COST_MAX.
+function ENT:GrowCost(dense)
+	local setting = EvilFungus.Setting("grow_cost")
+	if dense then return math.min(DENSE_GROW_COST * setting, DENSE_COST_MAX) end
+	return GROW_COST * setting
 end
 
 -- Puts a strand right on a route point from a strand that can see it, paid for like any other. The
@@ -730,7 +985,7 @@ function ENT:Leap(from, pos, normal, now, pay)
 	if from.burn or from.heat or from.air then return end
 	local mat = self.Mat
 	if EvilFungus.Strands() >= EvilFungus.Setting("max_nodes") or self.Limit and mat.count - mat.wovenCount >= self.Limit then return end
-	local cost = self:GrowCost()
+	local cost = self:GrowCost(from.dense)
 	local payer = pay or from
 	if payer.m < cost or (EvilFungus.SproutsLeft or 1) <= 0 then return end
 	local node = self.Mat:Leap(from, pos, normal, now, true)
@@ -760,12 +1015,6 @@ function ENT:Opened(node)
 	if self.Open and node then Open(self.Open, node) end
 end
 
-local function Heading(node)
-	local ang = node.normal:Angle()
-	local a = (node.tries or 0) / BUD_TRIES * math.pi * 2 + math.Rand(-0.3, 0.3)
-	return ang:Right() * math.cos(a) + ang:Up() * math.sin(a)
-end
-
 function ENT:Sow(from, dir, now)
 	if (EvilFungus.SproutsLeft or 0) <= 0 or from.burn or from.heat or from.air then return end
 	EvilFungus.SproutsLeft = EvilFungus.SproutsLeft - 1
@@ -773,34 +1022,6 @@ function ENT:Sow(from, dir, now)
 	if not node then return end
 	self:Meet(node, now)
 	return node
-end
-
-function ENT:Overgrow(now)
-	local open = self.Open
-	if not open then
-		open = { list = {}, at = {} }
-		self.Open = open
-		for _, node in pairs(self.Mat.nodes) do Open(open, node) end
-	end
-	if EvilFungus.Strands() - EvilFungus.Settled() >= OVERGROW_CAP then return end
-	local mat, spins = self.Mat, 0
-	while (EvilFungus.SproutsLeft or 0) > 0 and #open.list > 0 and spins < OVERGROW_SPINS do
-		spins = spins + 1
-		local node = open.list[math.random(#open.list)]
-		if node.dead or node.air or node.burn then
-			Close(open, node)
-		else
-			local dir = Heading(node)
-			local made = not mat:Covered(node.pos + dir * Mat.FELT, node.normal) and self:Sow(node, dir, now)
-			if self.Absorbed then return end
-			if made then
-				Open(open, made)
-			else
-				node.tries = (node.tries or 0) + 1
-				if node.tries >= BUD_TRIES then Close(open, node) end
-			end
-		end
-	end
 end
 
 -- There is only one fungus. Two mats that touch recognise each other and carry on as one.
@@ -845,10 +1066,6 @@ end
 
 function ENT:Spread(dt, now)
 	local mat = self.Mat
-	if EvilFungus.Setting("hurtilizer") > 0 then
-		self:Overgrow(now)
-		return
-	end
 	self.Open = nil
 	if self.Body < MIN_BODY then return end
 	local speed = EvilFungus.Setting("grow_speed")
@@ -877,7 +1094,7 @@ function ENT:Spread(dt, now)
 		frontier = {}
 		for _, t in ipairs(targets) do t.best, t.d2 = nil, math.huge end
 		for node in pairs(mat.full) do
-			if Frontier(node) then
+			if self:Frontier(node) then
 				if not node.air then frontier[#frontier + 1] = node end
 				for _, t in ipairs(targets) do
 					if t.tunnel > 0 or not node.air then
@@ -896,7 +1113,7 @@ function ENT:Spread(dt, now)
 		self.ReachDebt = self.ReachDebt - 1
 		self.ReachTurn = self.ReachTurn % #targets + 1
 		local t = targets[self.ReachTurn]
-		if not frontier or t.best and not Frontier(t.best) then Scan() end
+		if not frontier or t.best and not self:Frontier(t.best) then Scan() end
 		local best, target, tunnel, d2 = t.best, t.pos, t.tunnel, t.d2
 		local routed = t == targets[1] and self.Route and self:RouteFrom(now)
 		if routed then best, d2 = routed, routed.pos:DistToSqr(target) end
@@ -907,8 +1124,11 @@ function ENT:Spread(dt, now)
 			-- On a route the points are close together and the wander would only pull it off them.
 			if t == targets[1] and self.Route then jitter = jitter * ROUTE_JITTER end
 			local dir = (target - best.pos):GetNormalized() + VectorRand() * jitter
-			local grown = rise and self:Sprout(best, dir, now, nil, nil, true)
-			if not grown and not self.Absorbed then grown = self:Sprout(best, dir, now) end
+			-- A route may grow over its own leftovers rather than being refused by them; greedy growth has no way
+			-- through set and keeps its old refusal, so it does not double up on dead mat either.
+			local through = routed and self:Connected(now) or nil
+			local grown = rise and self:Sprout(best, dir, { now = now, rise = true, through = through })
+			if not grown and not self.Absorbed then grown = self:Sprout(best, dir, { now = now, through = through }) end
 			if self.Absorbed then return end
 			if routed then self:RouteStep(routed, grown, now) end
 		end
@@ -920,9 +1140,9 @@ function ENT:Spread(dt, now)
 		local from
 		for _ = 1, #frontier do
 			local i = math.random(#frontier)
-			if Frontier(frontier[i]) then from = frontier[i] break end
+			if self:Frontier(frontier[i]) then from = frontier[i] break end
 		end
-		if from then self:Sprout(from, VectorRand(), now) end
+		if from then self:Sprout(from, VectorRand(), { now = now }) end
 		if self.Absorbed then return end
 	end
 
@@ -938,12 +1158,13 @@ function ENT:Weave(dt, now, speed)
 	end
 	local cap = math.min(SPROUTS_PER_TICK, DEBT_CAP * math.max(1, EvilFungus.TimeScale()))
 	self.WeaveDebt = math.min(cap, self.WeaveDebt + WEAVE_RATE * speed * dt)
+	local opts = { now = now, spacing = WEAVE_SPACING, payer = s.nest, catch = s.rag }
 	while self.WeaveDebt >= 1 and (s.woven or 0) < WEAVE_MAX do
 		self.WeaveDebt = self.WeaveDebt - 1
 		local near = {}
 		self.Mat:Near(s.nest.pos, WEAVE_RADIUS, function(node) near[#near + 1] = node end)
 		if #near == 0 then return end
-		if self:Sprout(near[math.random(#near)], VectorRand(), now, WEAVE_SPACING, s.nest, nil, s.rag) then
+		if self:Sprout(near[math.random(#near)], VectorRand(), opts) then
 			s.woven = (s.woven or 0) + 1
 		end
 		if self.Absorbed then return end
@@ -993,13 +1214,18 @@ function EvilFungus.Taken(pos, clear)
 end
 local Taken = EvilFungus.Taken
 
--- A new patch on the ground at pos, starting with that much body and thinking with that mind.
-function EvilFungus.Plant(pos, normal, mass, mind, creator, limit)
+-- A new patch on the ground at pos. opts:
+--   mass     the body it starts with
+--   mind     the mind it thinks with
+--   creator  who gets the credit for it
+--   limit    cap on unsettled strands
+--   dense    the whole patch comes out dense, since the spore left a dense strand
+function EvilFungus.Plant(pos, normal, opts)
 	local spore = ents.Create("evil_fungus")
 	if not IsValid(spore) then return end
 	spore:SetPos(pos + normal * 4)
-	spore.SpawnAt, spore.SpawnUp, spore.StartMass = pos, normal, mass
-	spore.Mind, spore.Limit = mind, limit
+	spore.SpawnAt, spore.SpawnUp, spore.StartMass = pos, normal, opts.mass
+	spore.Mind, spore.Limit, spore.DenseAll = opts.mind, opts.limit, opts.dense
 	spore:Spawn()
 	spore:Activate()
 	Own(spore, creator)
@@ -1025,11 +1251,12 @@ function ENT:Spend(mass)
 	self.Body = self.Body * keep
 end
 
-function ENT:Throw(from, dir)
+function ENT:Throw(from, dir, dense)
 	local tr = util.TraceLine({ start = from, endpos = from + dir * SPORE_RANGE, mask = MASK_SOLID_BRUSHONLY })
 	if not tr.HitWorld or tr.HitSky or tr.HitNoDraw or tr.StartSolid or tr.Fraction <= 0.2 or Taken(tr.HitPos) then return false end
 	local mass = self.Body * SPORE_SHARE
-	if not EvilFungus.Plant(tr.HitPos, tr.HitNormal, mass, self.Mind, self:GetCreator()) then return true end
+	local opts = { mass = mass, mind = self.Mind, creator = self:GetCreator(), dense = dense }
+	if not EvilFungus.Plant(tr.HitPos, tr.HitNormal, opts) then return true end
 	self:Spend(mass)
 
 	local fx = EffectData()
@@ -1054,17 +1281,20 @@ function ENT:Spores(dt)
 	if not EvilFungus.Room() then return end
 
 	local from = self.Center + self.Up * 24
+	-- Note the strand it pushes out of: a spore off a dense one grows a patch that's dense throughout.
+	local src = self.Mat:Nearest(from, SPORE_SOURCE)
+	local dense = src and src.dense
 	local prey = self.Hunting and self.Smelled == self.Prey and self.Prey
 	local at = IsValid(prey) and self.Target
 	if at and from:DistToSqr(at) < SPORE_RANGE * SPORE_RANGE
-		and self:Throw(from, (at - from):GetNormalized()) then
+		and self:Throw(from, (at - from):GetNormalized(), dense) then
 		return
 	end
 	for _ = 1, SPORE_TRIES do
 		local dir = VectorRand()
 		dir.z = math.abs(dir.z) * 0.5 + 0.2
 		dir:Normalize()
-		if self:Throw(from, dir) then return end
+		if self:Throw(from, dir, dense) then return end
 	end
 end
 
