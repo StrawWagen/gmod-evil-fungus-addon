@@ -41,7 +41,7 @@ hook.Add("Think", "EvilFungusFire", function()
 	end
 	local life = BURN_TIME / speed
 	local nodes = EvilFungus.Client and EvilFungus.Client.nodes or {}
-	local eye = EvilFungus.View and EvilFungus.View.origin or EyePos()
+	local eye = Evil.Screen.origin
 	local r2 = RANGE * RANGE
 	local emitter, made, nearest, nearestD2 = nil, 0, nil, math.huge
 	for nid, at in pairs(burning) do

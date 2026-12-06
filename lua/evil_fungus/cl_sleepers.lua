@@ -466,7 +466,7 @@ EvilFungus.DrawPass("EvilFungusSleepers", function()
 		end
 	end
 	if #shapes > 0 then Draw(shapes, S) end
-	EvilFungus.Measure("sleepers", started)
+	EvilFungus.Measure("fungus sleepers", started)
 end)
 
 hook.Add("EntityRemoved", "EvilFungusSleepers", function(ent)

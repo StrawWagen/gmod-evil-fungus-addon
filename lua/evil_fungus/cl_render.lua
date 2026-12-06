@@ -42,8 +42,12 @@ local BODY_NODES = 500
 local BODY_CELL = 48
 local BODY_PICK = 0.1
 local STRAIGHT = 0.3
--- A strand of body this many pixels wide or more gets the band's sides and bends, and is rebuilt that often to pulse.
-local BODY_LOD = { { 7, 6, 2, 0.1 }, { 3, 4, 1, 0.25 }, { 0, 3, 1, 0.5 } }
+-- A cell whose body strands look this many pixels wide gets the band's sides and bends, and is rebuilt every pulse seconds. See Evil.Band
+local BODY_LOD = {
+	{ px = 7, sides = 6, segments = 2, pulse = 0.1 },
+	{ px = 3, sides = 4, segments = 1, pulse = 0.25 },
+	{ px = 0, sides = 3, segments = 1, pulse = 0.5 },
+}
 -- A body strand's width when working out a cell's band, and how far its strands can reach from the cell's middle.
 local BODY_NOM = 6
 local BODY_CELL_R = 72
@@ -64,8 +68,6 @@ local WEB_LIFT = 0.5
 local WEB_VARIANTS = 4
 local WEB_INSET = 0.004
 local VEIN_SHOWN = 4
-local VIEW_SLACK = 16
-local STALE_FRAMES = 2
 
 local WEB = CreateMaterial("evil_fungus_web", "UnlitGeneric", {
 	["$basetexture"] = "evil_fungus/web",
@@ -75,19 +77,14 @@ local WEB = CreateMaterial("evil_fungus_web", "UnlitGeneric", {
 	["$nocull"] = 1,
 })
 
-local COST_SMOOTH = 0.05
-local cv_cost = CreateClientConVar("evil_fungus_cost", "0", false, false, "Show how many milliseconds a frame the fungus takes to draw")
+local cv_stats = CreateClientConVar("evil_fungus_stats", "0", false, false, "Show how much of the fungus is being drawn. evil_cost shows how long it takes")
 local cv_pixels = CreateClientConVar("evil_fungus_min_pixels", "0.5", true, false, "Strands thinner than this many pixels on screen aren't drawn")
 local cv_cull = CreateClientConVar("evil_fungus_cull", "1", false, false, "Debug: 0 draws everything in range, whatever the view or size, to see what culling saves")
-local cv_check = CreateClientConVar("evil_fungus_view_check", "0", false, false, "Debug: shows where a test point should land on screen next to where it does, to check the zoom maths")
 
-EvilFungus.Cost = EvilFungus.Cost or {}
-
--- Milliseconds this part took, smoothed over the last few dozen frames.
+-- Reports the time since since to evil_cost, and returns now to time the next part from.
 function EvilFungus.Measure(name, since)
 	local t = SysTime()
-	local cost = EvilFungus.Cost
-	cost[name] = Lerp(COST_SMOOTH, cost[name] or 0, (t - since) * 1000)
+	Evil.Cost(name, t - since)
 	return t
 end
 
@@ -332,45 +329,25 @@ local function Radius(e)
 	return LevelRadius(e.level)
 end
 
--- What the camera sees, kept as plain numbers. Vector calls per chunk per frame add up, and a loop of nothing
--- but arithmetic stays fast.
+-- What the camera sees, copied out of Evil.GetScreen into upvalues. Vector calls per chunk per frame add up,
+-- and a loop of nothing but arithmetic stays fast.
 -- Everything is judged in pixels, not units, so zooming in just stretches every limit out with it.
-local Cam = {}
 local ex, ey, ez = 0, 0, 0
 local fx, fy, fz, rx, ry, rz, ux, uy, uz = 1, 0, 0, 0, 1, 0, 0, 0, 1
 local tanH, tanV, secH, secV = 1, 0.75, 1.414, 1.25
--- pxPerUnit is how many pixels a unit is across at a depth of one unit. kpx is how deep a unit of width goes before it's thinner than the pixel limit.
-local pxPerUnit, kpx = 720, 1440
+-- How deep a unit of width goes before it's thinner than the pixel limit. Shrinks with Evil.Quality
+local kpx = 1440
 -- False for views that aren't the player's own, which get a flat range and no culling.
 local framed = false
 -- The depth past which a strand of each level is thinner than the pixel limit.
 local zVis = {}
 
--- The engine's fov is across a 4:3 screen, so the vertical half-angle comes from that and the real aspect widens it.
-local function Aim(ox, oy, oz, ang, fov)
-	local c = Cam
-	c.ex, c.ey, c.ez = ox, oy, oz
-	c.fx, c.fy, c.fz = ang:Forward():Unpack()
-	c.rx, c.ry, c.rz = ang:Right():Unpack()
-	c.ux, c.uy, c.uz = ang:Up():Unpack()
-	local tv = math.tan(math.rad(fov) * 0.5) * 0.75
-	c.tanV, c.tanH = tv, tv * ScrW() / ScrH()
-	c.secV, c.secH = math.sqrt(1 + tv * tv), math.sqrt(1 + c.tanH * c.tanH)
-	c.pxPerUnit = ScrH() * 0.5 / tv
-	c.ok = true
-end
-
 local function Use()
-	local c = Cam
-	if not c.ok then
-		ex, ey, ez = EyePos():Unpack()
-		framed = false
-		return
-	end
-	ex, ey, ez = c.ex, c.ey, c.ez
-	fx, fy, fz, rx, ry, rz, ux, uy, uz = c.fx, c.fy, c.fz, c.rx, c.ry, c.rz, c.ux, c.uy, c.uz
-	tanH, tanV, secH, secV, pxPerUnit = c.tanH, c.tanV, c.secH, c.secV, c.pxPerUnit
-	kpx = pxPerUnit / math.max(0.05, cv_pixels:GetFloat())
+	local s = Evil.GetScreen()
+	ex, ey, ez = s.x, s.y, s.z
+	fx, fy, fz, rx, ry, rz, ux, uy, uz = s.fx, s.fy, s.fz, s.rx, s.ry, s.rz, s.ux, s.uy, s.uz
+	tanH, tanV, secH, secV = s.tanH, s.tanV, s.secH, s.secV
+	kpx = s.pxPerUnit * Evil.Quality() / math.max(0.05, cv_pixels:GetFloat())
 	for level = 0, LEVELS do zVis[level] = math.min(MAX_RANGE, 2 * LevelRadius(level) * kpx) end
 	framed = cv_cull:GetBool()
 end
@@ -673,13 +650,6 @@ local function Queue(e, M)
 	return 1
 end
 
-local function Lod(dist)
-	for _, band in ipairs(BODY_LOD) do
-		if band[1] <= 0 or dist < 2 * BODY_NOM * pxPerUnit / band[1] then return band end
-	end
-	return BODY_LOD[#BODY_LOD]
-end
-
 local function ForgetBody(cell)
 	if cell.bodyMesh then
 		cell.bodyMesh:Destroy()
@@ -698,7 +668,7 @@ local function BakeBody(cell)
 	if n == 0 then return end
 
 	-- A strand whose bow would be lost inside its own thickness is drawn straight.
-	local sides, most = cell.lod[2], cell.lod[3]
+	local sides, most = cell.lod.sides, cell.lod.segments
 	local t = RealTime() * PULSE_RATE * EvilFungus.Setting("pulse_speed")
 	local quads = 0
 	for i = 1, n do
@@ -759,8 +729,7 @@ local function Select(M)
 			count = count + 1
 			cells[count] = cell
 			cell.seen = now
-			local dx, dy, dz = cell.cx - ex, cell.cy - ey, cell.cz - ez
-			cell.lod = Lod(math.sqrt(dx * dx + dy * dy + dz * dz))
+			cell.lod = Evil.Band(cell, Evil.PixelsAt(cell.cx, cell.cy, cell.cz, 2 * BODY_NOM), BODY_LOD)
 		elseif cell.bodyMesh and now - (cell.seen or 0) > BODY_KEEP then
 			ForgetBody(cell)
 		end
@@ -790,7 +759,7 @@ local function DrawBody(main)
 		local stop = SysTime() + BODY_MS / 1000
 		for i = 1, cellCount do
 			local cell = cells[i]
-			if now - (cell.bodyBuilt or -math.huge) >= cell.lod[4] then
+			if now - (cell.bodyBuilt or -math.huge) >= cell.lod.pulse then
 				BakeBody(cell)
 				if SysTime() >= stop then break end
 			end
@@ -889,19 +858,6 @@ end
 
 hook.Add("Think", "EvilFungusRender", Show)
 
-local view = EvilFungus.View or { frame = -1 }
-EvilFungus.View = view
-
-hook.Add("RenderScene", "EvilFungusView", function(origin, angles, fov)
-	view.origin, view.angles, view.fov, view.frame = origin, angles, fov, FrameNumber()
-end)
-
-function EvilFungus.MainView(depth, _, sky3d)
-	if depth or sky3d then return false end
-	if view.frame ~= FrameNumber() or not view.origin then return true end
-	return not render.GetRenderTarget() or EyePos():DistToSqr(view.origin) < VIEW_SLACK * VIEW_SLACK
-end
-
 local IDENTITY = Matrix()
 
 local function Clean()
@@ -922,7 +878,7 @@ function EvilFungus.DrawPass(name, draw)
 	local drawn
 	local function Run(depth, sky, sky3d)
 		if depth or sky3d then return end
-		local main = EvilFungus.MainView(depth, sky, sky3d)
+		local main = Evil.MainView(depth, sky, sky3d)
 		drawn = FrameNumber()
 		Clean()
 		local clip = not render.GetRenderTarget() and render.EnableClipping(false)
@@ -955,24 +911,13 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 	if not M.cells then return end
 	local t = SysTime()
 	local frame = FrameNumber()
-	local first = false
-	local fresh = view.frame == frame and view.origin
-	if main and rebuilt ~= frame and (fresh or not render.GetRenderTarget() or frame - rebuilt > STALE_FRAMES) then
-		rebuilt, first = frame, true
-		if fresh then
-			Aim(fresh.x, fresh.y, fresh.z, view.angles, view.fov or 75)
-		else
-			local setup = render.GetViewSetup()
-			local o = setup.origin
-			Aim(o.x, o.y, o.z, setup.angles, setup.fov_unscaled or setup.fov)
-		end
-	end
 	if main then Use() else Legacy() end
 	lazyStop = SysTime() + LAZY_MS / 1000
-	if first then
+	if main and rebuilt ~= frame then
+		rebuilt = frame
 		Show()
 		Rebuild()
-		t = EvilFungus.Measure("rebuild", t)
+		t = EvilFungus.Measure("fungus rebuild", t)
 	end
 	if tally.frame ~= frame then
 		tally.frame, tally.lod0, tally.lod1, tally.far, tally.webs, tally.body, tally.cells = frame, 0, 0, 0, 0, 0, 0
@@ -1006,14 +951,14 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 			end
 		end
 	end
-	t = EvilFungus.Measure("chunks", t)
+	t = EvilFungus.Measure("fungus mat", t)
 	DrawBody(main)
-	EvilFungus.Measure("body", t)
+	EvilFungus.Measure("fungus body", t)
 end)
 
-hook.Add("HUDPaint", "EvilFungusCost", function()
-	if not cv_cost:GetBool() then return end
-	local M, c = EvilFungus.Client, EvilFungus.Cost
+hook.Add("HUDPaint", "EvilFungusStats", function()
+	if not cv_stats:GetBool() then return end
+	local M = EvilFungus.Client
 	local chunks, strands, patches, cellCountAll = 0, 0, 0, 0
 	for _, chunk in pairs(M.chunks) do
 		chunks = chunks + 1
@@ -1022,35 +967,15 @@ hook.Add("HUDPaint", "EvilFungusCost", function()
 	end
 	for _ in pairs(M.cells or {}) do cellCountAll = cellCountAll + 1 end
 	strands = strands - patches
+	-- Below evil_cost's readout, so both fit on screen at once
 	local lines = {
-		("rebuilding mat  %.2f ms"):format(c.rebuild or 0),
-		("drawing mat     %.2f ms  (%d chunks, %d strands, %d settled)"):format(c.chunks or 0, chunks, strands, patches),
-		("drawing body    %.2f ms  (%d strands)"):format(c.body or 0, M.bodyDrawn or 0),
+		("mat             %d chunks, %d strands, %d settled"):format(chunks, strands, patches),
+		("body            %d strands"):format(M.bodyDrawn or 0),
 		("meshes drawn    %d full, %d thin, %d far, %d web, %d body"):format(tally.lod0, tally.lod1, tally.far, tally.webs, tally.body),
 		("cells in view   %d of %d%s"):format(tally.cells, cellCountAll, framed and "" or "  (no view culling)"),
-		("sleepers        %.2f ms"):format(c.sleepers or 0),
 		("synced          %d of %d nodes"):format(M.count or 0, GetGlobal2Int(EvilFungus.NODES_VAR, 0)),
 	}
 	for i, line in ipairs(lines) do
-		draw.SimpleText(line, "BudgetLabel", 24, 120 + i * 14, color_white)
+		draw.SimpleText(line, "BudgetLabel", 24, 300 + i * 14, color_white)
 	end
-end)
-
--- A point ahead, to the side and up, should land on the green square. If the red one is somewhere else the zoom maths is off.
-hook.Add("HUDPaint", "EvilFungusViewCheck", function()
-	if not cv_check:GetBool() or not Cam.ok then return end
-	local c = Cam
-	local ahead, side, rise = 1000, 400, 250
-	local p = Vector(
-		c.ex + c.fx * ahead + c.rx * side + c.ux * rise,
-		c.ey + c.fy * ahead + c.ry * side + c.uy * rise,
-		c.ez + c.fz * ahead + c.rz * side + c.uz * rise)
-	local actual = p:ToScreen()
-	local sx = ScrW() * 0.5 * (1 + side / ahead / c.tanH)
-	local sy = ScrH() * 0.5 * (1 - rise / ahead / c.tanV)
-	surface.SetDrawColor(0, 255, 0)
-	surface.DrawRect(sx - 4, sy - 4, 8, 8)
-	surface.SetDrawColor(255, 0, 0)
-	surface.DrawRect(actual.x - 2, actual.y - 2, 4, 4)
-	draw.SimpleText(("expected %.0f, %.0f   actual %.0f, %.0f"):format(sx, sy, actual.x, actual.y), "BudgetLabel", 24, 240, color_white)
 end)
