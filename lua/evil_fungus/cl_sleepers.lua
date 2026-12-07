@@ -477,7 +477,7 @@ EvilFungus.DrawPass("EvilFungusSleepers", function()
 		render.SetMaterial(S.DENSE)
 		Draw(denseShapes, S, S.DENSE_TINT)
 	end
-	EvilFungus.Measure("sleepers", started)
+	EvilFungus.Measure("fungus sleepers", started)
 end)
 
 hook.Add("EntityRemoved", "EvilFungusSleepers", function(ent)
