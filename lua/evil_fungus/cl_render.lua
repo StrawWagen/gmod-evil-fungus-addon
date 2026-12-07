@@ -892,8 +892,9 @@ local function Tier(chunk, z, line)
 	return want
 end
 
--- Which tier a chunk draws at in this view, nil when it's off screen or too thin to see.
+-- Which tier a chunk draws at in this view, nil when it's off screen, too thin to see, or not built yet.
 local function Place(chunk, line)
+	if not (chunk.mesh or chunk.denseMesh) then return nil end
 	local cz = Depth(chunk.cx, chunk.cy, chunk.cz, chunk.R)
 	if not framed then return cz and 0 or nil end
 	if not cz or cz - chunk.R > chunk.dia * kpx then return nil end
