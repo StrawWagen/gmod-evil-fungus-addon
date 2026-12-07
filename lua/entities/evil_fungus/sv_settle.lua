@@ -1,9 +1,5 @@
 local Mat = EvilFungus.Mat
 
--- Settled mat is always on now that it's proved out; the setting that used to switch it off is gone. Kept as
--- a plain switch so it can be made optional again without digging the gate back out of the fold loop.
-local SETTLE = true
-
 local FOLD_INTERVAL = 2
 local FOLDS = 12
 local AGE = 30
@@ -69,9 +65,9 @@ function ENT:Rouse(now)
 	end
 end
 
-local function Loose(self, mat, node, now, age)
+local function Loose(self, mat, node, now)
 	return not node.air and not node.burn and not node.heat and not mat.woven[node] and node.m < GROW_MASS
-		and now - (node.born or 0) > age and node ~= self.Goal and node ~= self.PreyNode and not (self.Sources and self.Sources[node])
+		and now - (node.born or 0) > AGE and node ~= self.Goal and node ~= self.PreyNode and not (self.Sources and self.Sources[node])
 end
 
 local function Key(cell, bucket)
@@ -90,10 +86,8 @@ local function Flat(list)
 end
 
 function ENT:Settling(now)
-	if not SETTLE then return end
 	if now < (self.NextFold or 0) then return end
 	self.NextFold = now + FOLD_INTERVAL
-	local age, most = AGE, FOLDS
 	local mat = self.Mat
 	local groups, blocked = {}, {}
 	for _, node in pairs(mat.nodes) do
@@ -101,7 +95,7 @@ function ENT:Settling(now)
 		if not node.bucket then node.bucket = Mat.Bucket(node.normal) end
 		local key = not node.felt and not node.air and Key(cell, node.bucket)
 		if key and not blocked[key] then
-			if Loose(self, mat, node, now, age) then
+			if Loose(self, mat, node, now) then
 				local g = groups[key]
 				if not g then
 					g = { cell = cell, list = {} }
@@ -131,14 +125,14 @@ function ENT:Settling(now)
 				end
 			end
 			if clear then
-				self:Opened(mat:Fold(Flat(g.list), g.cell, now, keep))
+				mat:Fold(Flat(g.list), g.cell, now, keep)
 				folds = folds + 1
-				if folds >= most then break end
+				if folds >= FOLDS then break end
 			end
 		end
 	end
 	if folds > 0 then self.GoalStale = true end
-	self:Merging(now, stirring, age, RUNS)
+	self:Merging(now, stirring)
 end
 
 local function GridKey(bucket, c)
@@ -154,7 +148,7 @@ end
 
 -- Straight runs of settled patches the mat has linked, side by side on the same flat face, fold into one
 -- run each.
-function ENT:Merging(now, stirring, age, most)
+function ENT:Merging(now, stirring)
 	local mat = self.Mat
 	local at, grid = {}, {}
 	-- Walk a slice of the settled patches each pass instead of the whole tree. The cursor wraps, and a
@@ -176,7 +170,7 @@ function ENT:Merging(now, stirring, age, most)
 		cursor = node
 		scanned = scanned + 1
 		if node.sleepers and not node.run and not node.burn and not node.heat and not mat.woven[node]
-			and now - (node.born or 0) > age and node ~= self.Goal and node ~= self.PreyNode and not (self.Sources and self.Sources[node]) then
+			and now - (node.born or 0) > AGE and node ~= self.Goal and node ~= self.PreyNode and not (self.Sources and self.Sources[node]) then
 			local clear = true
 			for _, s in ipairs(stirring) do
 				local r = s[2] + KEEP_CLEAR + Mat.FELT
@@ -220,10 +214,9 @@ function ENT:Merging(now, stirring, age, most)
 					end
 					if #run >= 2 then
 						for _, p in ipairs(run) do used[p] = true end
-						local merged = mat:Fold(run, node.felt, now, true)
-						if merged then merged.run = true end
+						mat:Fold(run, node.felt, now, true).run = true
 						made = made + 1
-						if made >= most then
+						if made >= RUNS then
 							self.GoalStale, self.MergeAt = true, cursor
 							return
 						end

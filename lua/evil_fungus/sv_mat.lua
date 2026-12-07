@@ -25,8 +25,6 @@ local FELT_FACING = 0.5
 local FELT_GRID = 4
 local FELT_LATTICE = FELT / FELT_GRID
 local FELT_SPACING = 8
-local FELT_FULL = 10
-local SOW_SPACING = 40
 
 Mat.STEP = STEP
 Mat.FELT = FELT
@@ -233,12 +231,18 @@ function Mat:Remove(node)
 	if node.sleepers and not node.waking then Bury(self, node) end
 end
 
--- Hardens exactly this strand. Dense only ever turns on, so the client hears about it once.
-function Mat:Harden(node)
-	if node.dense or node.dead or node.felt or node.burn then return end
-	if EvilFungus.Setting("dense") <= 0 then return end
+-- Dense only ever turns on, so the client hears about it once.
+local function SetDense(node)
 	node.dense = true
 	if EvilFungus.Net and not node.hidden then EvilFungus.Net.Dense(node) end
+end
+
+-- Hardens this strand. A settled patch hardens with every strand asleep under it, so they wake up dense.
+function Mat:Harden(node)
+	if node.dense or node.burn or node.dead and not node.asleep then return end
+	if EvilFungus.Setting("dense") <= 0 then return end
+	SetDense(node)
+	for _, sleeper in ipairs(node.sleepers or {}) do self:Harden(sleeper) end
 end
 
 -- A strand torn out of the mat hardens what's still joined to it: every strand connected to the spot it
@@ -304,7 +308,7 @@ function Mat:Near(pos, radius, visit)
 	local x1, y1, z1 = math.floor((px + radius) / CELL), math.floor((py + radius) / CELL), math.floor((pz + radius) / CELL)
 	local cells = self.cells
 	-- Past the number of cells the mat actually has, walking those beats walking the box.
-	if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > (self.cellCount or 0) then
+	if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > self.cellCount then
 		for key, cell in pairs(cells) do
 			-- Undo Key: ix * 1048576 + iy * 1024 + iz, each offset by 512.
 			local iz = key % 1024 - 512
@@ -422,11 +426,9 @@ end
 function Mat:Grow(from, dir, now, spacing, through)
 	local pos, normal = self:Walk(from, dir, spacing and spacing * 1.5)
 	if not pos then return end
-	if self:Crowded(pos, normal, spacing) then
-		-- through is the route's body set: on a route, a landing spot held only by bodyless leftovers is grown
-		-- over anyway, so the stretch can finish and the body joins the leftovers instead of stopping at them.
-		if not (through and self:LeftoverOnly(pos, normal, spacing, through)) then return end
-	end
+	-- through is the route's body set: on a route, a landing spot held only by bodyless leftovers is grown
+	-- over anyway, so the stretch can finish and the body joins the leftovers instead of stopping at them.
+	if self:Crowded(pos, normal, spacing) and not (through and self:LeftoverOnly(pos, normal, spacing, through)) then return end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
 
 	local node = self:Add(pos, normal, nil, nil, from.dense)
@@ -513,10 +515,11 @@ end
 -- exactly as they were, and the patch standing in for them is hidden. Without it they're gone for good and
 -- the client gets the patch instead.
 local function FoldOne(self, list, cell, now, keep)
-	local inside, m, cx, cy, cz, nx, ny, nz = {}, 0, 0, 0, 0, 0, 0, 0
+	local inside, m, cx, cy, cz, nx, ny, nz, dense = {}, 0, 0, 0, 0, 0, 0, 0, 0
 	for _, node in ipairs(list) do
 		inside[node] = true
 		m = m + node.m
+		if node.dense then dense = dense + 1 end
 		cx, cy, cz = cx + node.x, cy + node.y, cz + node.z
 		local a, b, c = node.normal:Unpack()
 		nx, ny, nz = nx + a, ny + b, nz + c
@@ -571,6 +574,9 @@ local function FoldOne(self, list, cell, now, keep)
 	end
 
 	local felt = self:Felt(pos, normal, cell, n, keep and list or nil)
+	-- A patch is as hard as most of what it stands in for. Without keep the strands are gone, so this is all
+	-- that's left of their hardness.
+	if dense * 2 > n and not felt.dense then SetDense(felt) end
 	if keep then
 		for _, node in ipairs(list) do node.patch = felt end
 	end
@@ -618,19 +624,6 @@ function Mat:Felt(pos, normal, cell, folded, sleepers)
 	local set = self.felt[cell] or {}
 	set[felt] = true
 	self.felt[cell] = set
-	return felt
-end
-
-function Mat:Sow(from, dir, now)
-	local n = from.normal
-	dir = dir - n * dir:Dot(n)
-	if dir:LengthSqr() < 1e-6 then return end
-	dir:Normalize()
-	local pos, normal = self:Walk(from, dir, FELT)
-	if not pos or self:Crowded(pos, normal, SOW_SPACING) then return end
-	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
-	local felt = self:Felt(pos, normal, Mat.FeltCell(pos:Unpack()), FELT_FULL)
-	self:Link(from, felt, now)
 	return felt
 end
 

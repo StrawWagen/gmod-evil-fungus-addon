@@ -491,8 +491,7 @@ end
 local function Collect(edges, minLevel, perEdge, list, quads, dense)
 	for e in pairs(edges) do
 		if #list >= MAX_CHUNK_EDGES or quads + perEdge > MAX_CHUNK_QUADS then break end
-		local isDense = (e.a.dense or e.b.dense) and true or false
-		if (dense == nil or isDense == dense)
+		if (e.a.dense or e.b.dense or false) == dense
 			and e.level >= minLevel and (not (e.a.felt or e.b.felt) or e.level >= VEIN_SHOWN) then
 			list[#list + 1] = e
 			quads = quads + perEdge
@@ -553,19 +552,9 @@ local function Build(chunk)
 	end
 	chunk.lodStale = true
 
-	local list, dense, quads, denseQuads, tube = {}, {}, 0, 0, SEGMENTS * ROOT_SIDES
-	for e in pairs(chunk.edges) do
-		if #list + #dense >= MAX_CHUNK_EDGES or quads + denseQuads + tube > MAX_CHUNK_QUADS then break end
-		if not (e.a.felt or e.b.felt) or e.level >= VEIN_SHOWN then
-			if e.a.dense or e.b.dense then
-				dense[#dense + 1] = e
-				denseQuads = denseQuads + tube
-			else
-				list[#list + 1] = e
-				quads = quads + tube
-			end
-		end
-	end
+	local list, dense = {}, {}
+	local quads = Collect(chunk.edges, 0, SEGMENTS * ROOT_SIDES, list, 0, false)
+	local denseQuads = Collect(chunk.edges, 0, SEGMENTS * ROOT_SIDES, dense, 0, true)
 
 	local dia = 0
 	for _, e in ipairs(list) do dia = math.max(dia, 2 * Radius(e)) end
@@ -903,53 +892,50 @@ local function Tier(chunk, z, line)
 	return want
 end
 
+-- Which tier a chunk draws at in this view, nil when it's off screen or too thin to see.
+local function Place(chunk, line)
+	local cz = Depth(chunk.cx, chunk.cy, chunk.cz, chunk.R)
+	if not framed then return cz and 0 or nil end
+	if not cz or cz - chunk.R > chunk.dia * kpx then return nil end
+	return Tier(chunk, cz, line)
+end
+
+-- Draws one skin of a cell. The plain pass places every chunk and the dense pass reuses that,
+-- so the dense pass must run straight after the plain one, over the same cells.
 local function DrawCell(cell, z, dense)
 	local list = CellList(cell)
-	if not framed then
-		for i = 1, #list do
-			local chunk = list[i]
-			local im
-			if dense then im = chunk.denseMesh else im = chunk.mesh end
-			if Depth(chunk.cx, chunk.cy, chunk.cz, chunk.R) then
-				if dense then Blit(im, "dense") else Blit(im, "lod0") end
+	if framed then
+		local near = z - cell.R
+		if near > zVis[LEVELS] then return end
+		if near > zVis[FAR_LEVEL - 1] then
+			-- BuildMesh returns false for an empty cell, so this is nil, not falsy, or the call repeats every frame.
+			if cell.farStale or cell.far == nil or cell.farDense == nil then LazyFar(cell) end
+			local far
+			if dense then far = cell.farDense else far = cell.far end
+			-- Still nil when the frame ran out of time to build it, so the chunks stand in below.
+			if far ~= nil then
+				Blit(far, dense and "farDense" or "far")
+				return
 			end
-		end
-		return
-	end
-
-	local near = z - cell.R
-	if near > zVis[LEVELS] then return end
-	if near > zVis[FAR_LEVEL - 1] then
-		-- BuildMesh returns false for an empty cell, so this is nil, not falsy, or the call repeats every frame.
-		if cell.farStale or cell.far == nil or cell.farDense == nil then LazyFar(cell) end
-		local far
-		if dense then far = cell.farDense else far = cell.far end
-		-- Still nil when the frame ran out of time to build it, so the chunks stand in below.
-		if far ~= nil then
-			Blit(far, dense and "farDense" or "far")
-			return
 		end
 	end
 
 	local line = zVis[TIER_MIN - 1]
 	for i = 1, #list do
 		local chunk = list[i]
+		if not dense then chunk.placed = Place(chunk, line) end
+		local tier = chunk.placed
 		local full
 		if dense then full = chunk.denseMesh else full = chunk.mesh end
-		if full then
-			local cz = Depth(chunk.cx, chunk.cy, chunk.cz, chunk.R)
-			if cz and cz - chunk.R <= chunk.dia * kpx then
-				if Tier(chunk, cz, line) == 1 then
-					if chunk.lod1 == nil or chunk.denseLod1 == nil or chunk.lodStale then LazyTier(chunk) end
-					local thin
-					if dense then thin = chunk.denseLod1 else thin = chunk.lod1 end
-					-- Same as the far mesh: nil until there's time to build it, so the full mesh stands in.
-					if thin == nil then thin = full end
-					Blit(thin, dense and "lodDense" or "lod1")
-				else
-					Blit(full, dense and "dense" or "lod0")
-				end
-			end
+		if full and tier == 1 then
+			if chunk.lod1 == nil or chunk.denseLod1 == nil or chunk.lodStale then LazyTier(chunk) end
+			local thin
+			if dense then thin = chunk.denseLod1 else thin = chunk.lod1 end
+			-- Same as the far mesh: nil until there's time to build it, so the full mesh stands in.
+			if thin == nil then thin = full end
+			Blit(thin, dense and "lodDense" or "lod1")
+		elseif full and tier == 0 then
+			Blit(full, dense and "dense" or "lod0")
 		end
 	end
 end

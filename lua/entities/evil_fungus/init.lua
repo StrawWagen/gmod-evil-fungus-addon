@@ -129,14 +129,6 @@ function EvilFungus.Strands()
 	return n
 end
 
-function EvilFungus.Settled()
-	local n = 0
-	for colony in pairs(EvilFungus.Colonies) do
-		if colony.Mat then n = n + colony.Mat.settledCount end
-	end
-	return n
-end
-
 function EvilFungus.Woven()
 	local n = 0
 	for colony in pairs(EvilFungus.Colonies) do
@@ -195,7 +187,6 @@ function ENT:Initialize()
 	self.Parts, self.Bias, self.ReachTurn = {}, {}, 0
 	self.NextDecide = 0
 	self.TargetUntil = 0
-	self.NextMove = 0
 	self.Claimed = {}
 	self.Costs, self.CostReport, self.CostSince = {}, {}, now
 	self:InitFeel()
@@ -287,14 +278,10 @@ local function Behind(node, x, y, z)
 end
 
 -- The strand nearest a point. sided discounts strands whose face looks away, so the body goes for the front
--- of something rather than the far side of it. Distance is the only thing that counts: body in a strand says
--- nothing about whether it's worth aiming at, and a bare path is still the shortest way there.
+-- of something rather than the far side of it.
 function ENT:Closest(pos, sided)
 	local px, py, pz = pos:Unpack()
-	local function ok(n)
-		return not sided or not Behind(n, px, py, pz)
-	end
-	local node = self.Mat:Nearest(pos, NEAR_GOAL, ok)
+	local node = self.Mat:Nearest(pos, NEAR_GOAL, sided and function(n) return not Behind(n, px, py, pz) end or nil)
 	if node then return node end
 	local bestD2 = math.huge
 	for _, n in pairs(self.Mat.nodes) do
@@ -306,8 +293,6 @@ function ENT:Closest(pos, sided)
 	return node
 end
 
--- The goal is kept honest here as the mat changes underfoot: a strand cut loose from the body, too thin to plant
--- from, or a settled patch standing where its strands should be is judged here, not left for growth to trip over.
 -- What a strand costs the body to crawl along: thicker strands are cheaper, heat and fire make one dearer. The
 -- flow field and the search for where the body is coming from both measure distance this way, so they agree.
 local function EdgeCost(mat, e, now)
@@ -315,6 +300,22 @@ local function EdgeCost(mat, e, now)
 	local heat = math.max(e.a.heat or 0, e.b.heat or 0)
 	return e.len / mat:Conductance(e, now) * (1 + heat * HEAT_COST)
 end
+
+-- What growth can start from. Spread's frontier scan and the goal upkeep below both judge a strand by these.
+
+-- What a strand must hold before it can plant from it: the price of the strand, plus a sliver left over. Growing
+-- off a dense strand costs more than off a plain one, so the price is the real gate.
+function ENT:CanPlant(node)
+	return node.m > self:GrowCost(node.dense) + PLANT_RESERVE
+end
+
+function ENT:Frontier(node)
+	return self:CanPlant(node) and not node.burn and not node.heat
+end
+
+-- Keeping the goal on live mat. As the mat changes underfoot, a strand cut loose from the body, too thin to
+-- plant from, or a settled patch standing where its strands should be is caught here, not left for growth to
+-- trip over. Leftover, at the bottom, is the entry point.
 
 -- Whether body on the mat can crawl out to a strand at all: a shortest-path search runs out from it over the same
 -- cost the flow field uses and stops at the first piece actually carrying body. The first answer is whether the
@@ -336,17 +337,6 @@ function ENT:Reachable(node, now, lobe)
 			return false
 		end)
 	return mine, anywhere
-end
-
--- What a strand must hold before it can plant from it: the price of the strand, plus a sliver left over. Growing
--- off a dense strand costs more than off a plain one, so the price is the real gate.
-function ENT:CanPlant(node)
-	return node.m > self:GrowCost(node.dense) + PLANT_RESERVE
-end
-
--- Can plant, and isn't in a state growth can't start from. The one rule the frontier scan and the goal share.
-function ENT:Frontier(node)
-	return self:CanPlant(node) and not node.burn and not node.heat
 end
 
 -- A settled patch (or a run of them) stands in for a clump of strands that no longer exist. Growing off one is a
@@ -380,7 +370,7 @@ function ENT:GrowFrom(node, now, lobe)
 	local best, bestD2, spare, spareD2, near, nearD2
 	local px, py, pz = (self.Target or node.pos):Unpack()
 	for other in pairs(self.Mat.full) do
-		if other ~= node and self:CanPlant(other) and not other.dead and not other.burn and not other.heat then
+		if other ~= node and not other.dead and self:Frontier(other) then
 			local dx, dy, dz = other.x - px, other.y - py, other.z - pz
 			local d2 = dx * dx + dy * dy + dz * dz
 			if not spareD2 or d2 < spareD2 then spare, spareD2 = other, d2 end
@@ -404,23 +394,23 @@ function ENT:Feedable(node, now)
 	return self:Connected(now)[node] == true
 end
 
--- The strand nearest a spot that the body can feed, preferring the face turned toward the target. Distance alone
--- picks scraps cut off from the mat, and a goal parked on one looks like it is on its way for a moment and then
--- goes nowhere while strands that do have body to spare sit unfelt.
+-- The strand nearest a spot that the body can feed, for steering the body at. sided prefers the face turned
+-- toward the spot. Distance over the whole mat picks scraps cut off from it, and a goal parked on one looks like
+-- it is on its way for a moment and then goes nowhere.
 function ENT:FeedNear(pos, now, sided)
 	local body = self:Connected(now)
 	local px, py, pz = pos:Unpack()
-	local function Front(n) return not sided or not Behind(n, px, py, pz) end
-	local node = self.Mat:Nearest(pos, FEED_SCAN, function(n) return body[n] and not n.air and Front(n) end)
+	local function Ok(n) return body[n] and not n.air and (not sided or not Behind(n, px, py, pz)) end
+	local node = self.Mat:Nearest(pos, FEED_SCAN, Ok)
 	if node then return node end
-	local best, bestD2 = nil, math.huge
+	local bestD2 = math.huge
 	for n in pairs(body) do
-		if not n.air and not n.dead and Front(n) then
+		if not n.dead and Ok(n) then
 			local d2 = n.pos:DistToSqr(pos)
-			if d2 < bestD2 then best, bestD2 = n, d2 end
+			if d2 < bestD2 then node, bestD2 = n, d2 end
 		end
 	end
-	return best
+	return node
 end
 
 -- A strand the goal has been sitting on for its grace that can't put out another strand -- a lone point, or
@@ -671,7 +661,7 @@ function ENT:Decide(now)
 		-- nearest the prey, so Leftover has the last word: it steps off a starved tip onto the nearest strand
 		-- that can actually grow. It answers none only when it culls the strand or splits a settled patch into
 		-- real ones, and then the pick is made again.
-		goal = self:Leftover(goal, now) or nearest()
+		goal = self:Leftover(goal, now) or self:Around(nearest(), now)
 		-- After Leftover, so it names the strand the goal ends up on and not the one it was moved off.
 		self.PreyNode = goal
 	elseif self.Tending then
@@ -693,7 +683,7 @@ function ENT:Decide(now)
 		-- Relentless never lets it settle: once the goal is reached, it picks the next spot, a beat later so a
 		-- failed pick does not re-trace every tick.
 		local arrived = relentless and self.Target and self.Goal
-			and self.Goal.pos:Distance(self.Target) < ARRIVE and now >= self.NextMove
+			and self.Goal.pos:Distance(self.Target) < ARRIVE and now >= (self.NextMove or 0)
 		if not self.Target or now >= self.TargetUntil or arrived then
 			self:PickTarget(now)
 			self.NextMove = now + RELENTLESS_STEP
@@ -894,7 +884,6 @@ end
 
 function ENT:Slump(dt)
 	local mat = self.Mat
-	local now = CurTime()
 	local n = 0
 	for node in pairs(mat.full) do
 		n = n + 1
@@ -996,34 +985,6 @@ function ENT:Leap(from, pos, normal, now, pay)
 	return node
 end
 
-local function Open(open, node)
-	if open.at[node] then return end
-	local n = #open.list + 1
-	open.list[n], open.at[node] = node, n
-end
-
-local function Close(open, node)
-	local i = open.at[node]
-	if not i then return end
-	local list, n = open.list, #open.list
-	local last = list[n]
-	list[i], open.at[last] = last, i
-	list[n], open.at[node] = nil, nil
-end
-
-function ENT:Opened(node)
-	if self.Open and node then Open(self.Open, node) end
-end
-
-function ENT:Sow(from, dir, now)
-	if (EvilFungus.SproutsLeft or 0) <= 0 or from.burn or from.heat or from.air then return end
-	EvilFungus.SproutsLeft = EvilFungus.SproutsLeft - 1
-	local node = self.Mat:Sow(from, dir, now)
-	if not node then return end
-	self:Meet(node, now)
-	return node
-end
-
 -- There is only one fungus. Two mats that touch recognise each other and carry on as one.
 function ENT:Meet(node, now)
 	local range = node.felt and Mat.FELT or Mat.FUSE
@@ -1045,11 +1006,6 @@ function ENT:Fuse(other, mine, theirs, now)
 
 	if not IsValid(keep:GetCreator()) then Own(keep, lose:GetCreator()) end
 	keep.Mat:Absorb(lose.Mat)
-	if keep.Open and lose.Open then
-		for _, node in ipairs(lose.Open.list) do Open(keep.Open, node) end
-	else
-		keep.Open = nil
-	end
 	keep.Limit = keep.Limit and lose.Limit and keep.Limit + lose.Limit or nil
 	EvilFungus.Converge(keep.Mind, lose.Mind)
 	keep.Mat:Link(mine, theirs, now)
@@ -1066,7 +1022,6 @@ end
 
 function ENT:Spread(dt, now)
 	local mat = self.Mat
-	self.Open = nil
 	if self.Body < MIN_BODY then return end
 	local speed = EvilFungus.Setting("grow_speed")
 	local sprawl = EvilFungus.Setting("sprawl")

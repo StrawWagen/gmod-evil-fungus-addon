@@ -836,9 +836,7 @@ function Hosts.Rise(s, tether)
 	rag:SetCollisionGroup(COLLISION_GROUP_WEAPON)
 	rag:SetNW2Int(EvilFungus.STAGE_VAR, HOST)
 	-- Same skin that took it: judge the mat at the nest again, since the host may rise long after the capture.
-	if EvilFungus.Sleep.MostlyDense then
-		rag:SetNW2Bool(EvilFungus.DENSE_VAR, EvilFungus.Sleep.MostlyDense(colony and colony.Mat, s.nest and s.nest.pos))
-	end
+	rag:SetNW2Bool(EvilFungus.DENSE_VAR, EvilFungus.Sleep.MostlyDense(colony and colony.Mat, s.nest and s.nest.pos))
 
 	local now = CurTime()
 	local h = {

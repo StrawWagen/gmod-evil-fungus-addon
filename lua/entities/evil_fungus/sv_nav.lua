@@ -38,8 +38,7 @@ local PLAN_DROP = 512
 local LOCK_TIME = 6
 local KEEP_MOVED = 400
 -- A route ending this close to the target still counts as being on it, whether or not the far end can see
--- the target: a short strafe behind a crate used to throw the whole way round away, since only the line of
--- sight counted.
+-- the target, so a short strafe behind a crate doesn't throw the whole way round away.
 local KEEP_NEAR = 160
 -- A route point only counts as reached when a strand is planted on the point itself. Growth steps in
 -- strides and lands where it lands, so LeapTo puts a node exactly on the point to finish it; merely
@@ -92,7 +91,7 @@ hook.Add("Tick", "EvilFungusNav", function()
 	for colony in pairs(EvilFungus.Colonies or {}) do
 		if IsValid(colony) and colony.Plan then n = n + 1 end
 	end
-	local rate = EvilFungus.Setting("nav_rate") or 1
+	local rate = EvilFungus.Setting("nav_rate")
 	local budget = math.max(1, math.floor(EXPANSIONS_PER_TICK * rate + 0.5))
 	EvilFungus.NavLeft = budget
 	EvilFungus.NavShare = math.max(1, math.floor(budget / math.max(1, n)))
@@ -148,8 +147,6 @@ local function Pop(heap)
 	return top
 end
 
--- Where on the mat to start feeling from: the bit already nearest, which is where greed got stuck, and a
--- scattering from the rest, since the way round often starts somewhere else entirely.
 -- The strands a search may start from: everything joined by strands to wherever most of the mass is, plus
 -- any other piece still carrying body of its own. The biggest piece is the body proper, the only thing flow
 -- can reach, but a lobe cut off from it (burnt through, blown apart, settled away) keeps whatever body it
@@ -180,8 +177,7 @@ function ENT:Connected(now)
 			if mass >= CARRY_MASS then live[#live + 1] = part end
 		end
 	end
-	local body = {}
-	for n in pairs(best or {}) do body[n] = true end
+	local body = best or {}
 	for _, part in ipairs(live) do
 		if part ~= best then
 			for n in pairs(part) do body[n] = true end
@@ -191,31 +187,14 @@ function ENT:Connected(now)
 	return body
 end
 
--- The strand of the body nearest a spot, for steering the body at. Anything joined to the body counts, a bare
--- front tip included: the piece feeds it, so where it lies is where the body is heading, and refusing it sends
--- the body all the way back to whatever last held mass.
-local function BodyNearest(mat, body, pos)
-	local node = mat:Nearest(pos, 96, function(n) return body[n] and not n.air end)
-	if node then return node end
-	local bestD2 = math.huge
-	for n in pairs(body) do
-		if not n.air and not n.dead then
-			local d2 = n.pos:DistToSqr(pos)
-			if d2 < bestD2 then node, bestD2 = n, d2 end
-		end
-	end
-	return node
-end
-
+-- Where on the mat to start feeling from: the bit already nearest, which is where greed got stuck, and a
+-- scattering from the rest, since the way round often starts somewhere else entirely.
 -- Settled mat counts too. A patch with strands asleep under it offers those strands, each where it
 -- really lies, rather than the one hidden stand-in at the patch's middle; they're woken once a route
 -- starting there is followed.
 local function Seeds(body, target)
 	local near, pool = {}, {}
 	local function Consider(node)
-		-- A bare strand still seeds a search: it is joined to the body, so it can be fed from the rest, and a
-		-- path of bare strands is a path. Only pieces with no body anywhere are left out, and those never get
-		-- here -- they aren't in the body set.
 		pool[#pool + 1] = node
 		local d2 = node.pos:DistToSqr(target)
 		if #near < SEEDS_NEAR or d2 < near[#near].d2 then
@@ -586,7 +565,7 @@ function ENT:RouteFrom(now)
 	local body = self:Connected(now)
 	local from = route.from
 	if route.fromFor ~= route.i or not from or from.dead or not body[from] then
-		from = BodyNearest(self.Mat, body, route.points[route.i - 1].pos)
+		from = self:FeedNear(route.points[route.i - 1].pos, now)
 		route.from, route.fromFor = from, route.i
 	end
 	return from
@@ -651,7 +630,7 @@ function ENT:Navigate(goal, now)
 	local point, moved = self:RoutePoint(now)
 	if point then
 		self.Waypoint = point
-		return self:RouteFrom(now) or BodyNearest(self.Mat, self:Connected(now), point) or goal
+		return self:RouteFrom(now) or self:FeedNear(point, now) or goal
 	end
 
 	-- A search only gets thrown away when the target ends up somewhere else entirely. Someone running about,
