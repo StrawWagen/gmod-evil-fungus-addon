@@ -227,6 +227,7 @@ function ENT:Think()
 		t = self:Cost("nav", t)
 		self:Settling(now)
 		self:Rouse(now)
+		self.Mat:Heal(now)
 		t = self:Cost("settle", t)
 		self:Feel(now)
 		self:Cost("feel", t)
@@ -303,14 +304,18 @@ end
 
 -- What growth can start from. Spread's frontier scan and the goal upkeep below both judge a strand by these.
 
--- What a strand must hold before it can plant from it: the price of the strand, plus a sliver left over. Growing
--- off a dense strand costs more than off a plain one, so the price is the real gate.
-function ENT:CanPlant(node)
-	return node.m > self:GrowCost(node.dense) + PLANT_RESERVE
+-- What a strand must hold before it can plant from it: the price of the strand, plus a sliver left over.
+-- cost is GrowCost. A scan over the whole mat works it out once, not per strand.
+local function Plantable(node, cost)
+	return node.m > cost + PLANT_RESERVE
 end
 
-function ENT:Frontier(node)
-	return self:CanPlant(node) and not node.burn and not node.heat
+local function Frontier(node, cost)
+	return Plantable(node, cost) and not node.burn and not node.heat and not Mat.Flinching(node)
+end
+
+function ENT:CanPlant(node)
+	return Plantable(node, self:GrowCost())
 end
 
 -- Keeping the goal on live mat. As the mat changes underfoot, a strand cut loose from the body, too thin to
@@ -369,8 +374,9 @@ function ENT:GrowFrom(node, now, lobe)
 	local lobeOf = self.LobeOf
 	local best, bestD2, spare, spareD2, near, nearD2
 	local px, py, pz = (self.Target or node.pos):Unpack()
+	local cost = self:GrowCost()
 	for other in pairs(self.Mat.full) do
-		if other ~= node and not other.dead and self:Frontier(other) then
+		if other ~= node and not other.dead and Frontier(other, cost) then
 			local dx, dy, dz = other.x - px, other.y - py, other.z - pz
 			local d2 = dx * dx + dy * dy + dz * dz
 			if not spareD2 or d2 < spareD2 then spare, spareD2 = other, d2 end
@@ -812,6 +818,17 @@ end
 local flowList = {}
 local Conductance, Thicken, SetMass = Mat.Conductance, Mat.Thicken, Mat.SetMass
 
+-- A scab can't burn. With fire on it or right next to it, it holds on to everything it has instead of
+-- passing body on to strands that are about to go up.
+local function Sheltering(node)
+	if node.heat then return true end
+	local edges = node.edges
+	for j = 1, #edges do
+		if (edges[j].a == node and edges[j].b or edges[j].a).burn then return true end
+	end
+	return false
+end
+
 function ENT:Flow(dt, now, rate)
 	local dist, mat = self.Dist, self.Mat
 	if not dist then return end
@@ -828,26 +845,31 @@ function ENT:Flow(dt, now, rate)
 		flowList[i] = nil
 		local m = node.m
 		local heat = node.burn and 2 or node.heat
-		if m > EMPTY and not node.dead and heat then
+		local hold = node.dense and Sheltering(node)
+		if m > EMPTY and not node.dead and heat and not hold then
+			-- A scab only takes in up to CAP, or one scab ends up holding the whole body.
 			local edges, safe = node.edges, 0
 			for j = 1, #edges do
 				local other = edges[j].a == node and edges[j].b or edges[j].a
-				if (other.burn and 2 or other.heat or 0) < heat and not other.asleep then safe = safe + 1 end
+				if (other.burn and 2 or other.heat or 0) < heat and not other.asleep and not (other.dense and other.m >= CAP) then
+					safe = safe + 1
+				end
 			end
 			if safe > 0 then
 				local q = m * math.min(0.9, FLEE * dt) / safe
 				for j = 1, #edges do
 					local e = edges[j]
 					local other = e.a == node and e.b or e.a
-					if (other.burn and 2 or other.heat or 0) < heat and not other.asleep then
-						SetMass(mat, other, other.m + q)
+					if (other.burn and 2 or other.heat or 0) < heat and not other.asleep and not (other.dense and other.m >= CAP) then
+						local give = other.dense and math.min(q, CAP - other.m) or q
+						SetMass(mat, other, other.m + give)
 						other.fed = now
-						m = m - q
+						m = m - give
 					end
 				end
 				SetMass(mat, node, m)
 			end
-		elseif m > EMPTY and not node.dead then
+		elseif m > EMPTY and not node.dead and not hold then
 			local edges = node.edges
 			local d, down, to = dist[node] or math.huge, nil, nil
 			for j = 1, #edges do
@@ -933,9 +955,9 @@ end
 --   through  body set a route may grow over its own leftovers with
 function ENT:Sprout(from, dir, opts)
 	local now = opts.now
-	if from.burn or from.heat then return end
+	if from.burn or from.heat or Mat.Flinching(from) then return end
 	local payer = opts.payer or from
-	local cost = self:GrowCost(from.dense)
+	local cost = self:GrowCost()
 	if payer.m < cost or (EvilFungus.SproutsLeft or 1) <= 0 then return end
 	EvilFungus.SproutsLeft = (EvilFungus.SproutsLeft or 1) - 1
 	local node
@@ -960,10 +982,11 @@ function ENT:Sprout(from, dir, opts)
 	return node
 end
 
--- What one plant costs in body. A dense strand costs DENSE_GROW_COST instead, up to DENSE_COST_MAX.
-function ENT:GrowCost(dense)
+-- What one plant costs in body. A mat grown from a dense spore puts down dense strands, which cost
+-- DENSE_GROW_COST instead, up to DENSE_COST_MAX.
+function ENT:GrowCost()
 	local setting = EvilFungus.Setting("grow_cost")
-	if dense then return math.min(DENSE_GROW_COST * setting, DENSE_COST_MAX) end
+	if self.Mat.dense then return math.min(DENSE_GROW_COST * setting, DENSE_COST_MAX) end
 	return GROW_COST * setting
 end
 
@@ -971,10 +994,10 @@ end
 -- plant is forced past the crowding check, since a point only counts as reached once a strand is on it.
 -- pay names the strand the body comes out of, for when that is not the one the strand grows from.
 function ENT:Leap(from, pos, normal, now, pay)
-	if from.burn or from.heat or from.air then return end
+	if from.burn or from.heat or from.air or Mat.Flinching(from) then return end
 	local mat = self.Mat
 	if EvilFungus.Strands() >= EvilFungus.Setting("max_nodes") or self.Limit and mat.count - mat.wovenCount >= self.Limit then return end
-	local cost = self:GrowCost(from.dense)
+	local cost = self:GrowCost()
 	local payer = pay or from
 	if payer.m < cost or (EvilFungus.SproutsLeft or 1) <= 0 then return end
 	local node = self.Mat:Leap(from, pos, normal, now, true)
@@ -1039,21 +1062,26 @@ function ENT:Spread(dt, now)
 	-- New strands start empty, so the edge it grows from only changes once a strand's cost takes it under.
 	-- Only what's on a surface wanders off. What's up in the air is only ever there to reach something.
 	local frontier
+	local cost = self:GrowCost()
 	local targets = {}
+	local function Aim(pos, tunnel)
+		local tx, ty, tz = pos:Unpack()
+		targets[#targets + 1] = { pos = pos, tunnel = tunnel, tx = tx, ty = ty, tz = tz }
+	end
 	local main = self.Waypoint or self.Target
-	if main then targets[1] = { pos = main, tunnel = self.Hunting and self.Tunnel or 0 } end
+	if main then Aim(main, self.Hunting and self.Tunnel or 0) end
 	for _, lobe in ipairs(self.Parts) do
-		if lobe.target then targets[#targets + 1] = { pos = lobe.target, tunnel = 0 } end
+		if lobe.target then Aim(lobe.target, 0) end
 	end
 	local function Scan()
 		frontier = {}
 		for _, t in ipairs(targets) do t.best, t.d2 = nil, math.huge end
 		for node in pairs(mat.full) do
-			if self:Frontier(node) then
+			if Frontier(node, cost) then
 				if not node.air then frontier[#frontier + 1] = node end
 				for _, t in ipairs(targets) do
 					if t.tunnel > 0 or not node.air then
-						local tx, ty, tz = t.pos:Unpack()
+						local tx, ty, tz = t.tx, t.ty, t.tz
 						local dx, dy, dz = node.x - tx, node.y - ty, node.z - tz
 						local d2 = dx * dx + dy * dy + dz * dz
 						if Behind(node, tx, ty, tz) then d2 = d2 * BEHIND end
@@ -1068,7 +1096,7 @@ function ENT:Spread(dt, now)
 		self.ReachDebt = self.ReachDebt - 1
 		self.ReachTurn = self.ReachTurn % #targets + 1
 		local t = targets[self.ReachTurn]
-		if not frontier or t.best and not self:Frontier(t.best) then Scan() end
+		if not frontier or t.best and not Frontier(t.best, cost) then Scan() end
 		local best, target, tunnel, d2 = t.best, t.pos, t.tunnel, t.d2
 		local routed = t == targets[1] and self.Route and self:RouteFrom(now)
 		if routed then best, d2 = routed, routed.pos:DistToSqr(target) end
@@ -1095,7 +1123,7 @@ function ENT:Spread(dt, now)
 		local from
 		for _ = 1, #frontier do
 			local i = math.random(#frontier)
-			if self:Frontier(frontier[i]) then from = frontier[i] break end
+			if Frontier(frontier[i], cost) then from = frontier[i] break end
 		end
 		if from then self:Sprout(from, VectorRand(), { now = now }) end
 		if self.Absorbed then return end

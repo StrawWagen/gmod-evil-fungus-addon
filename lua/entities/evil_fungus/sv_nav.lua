@@ -482,7 +482,7 @@ function ENT:LeapTo(p, now)
 		-- On the crease first, so the strand follows the solid round the bend instead of cutting the corner.
 		-- The crease strand is new and has no body of its own yet, so the strand the reach starts from pays
 		-- for both plants; it has to be able to afford both before the first one goes down.
-		if from.m < self:GrowCost(from.dense) * 2 then return end
+		if from.m < self:GrowCost() * 2 then return end
 		local crease = self:Leap(from, c.pos, c.normal, now)
 		if not crease then return end
 		body[crease] = true

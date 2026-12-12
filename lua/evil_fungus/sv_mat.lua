@@ -13,6 +13,8 @@ local LIFT = 4
 local MASK = MASK_SOLID_BRUSHONLY
 local D_FLOOR = 0.4
 local D_MAX = 10
+-- Widest a vein through a scab gets. Just over the floor, so body still trickles through.
+local SCAR_D = 1
 local D_GAIN = 0.06
 local D_DECAY = 0.004
 local EMPTY = 0.01
@@ -25,6 +27,18 @@ local FELT_FACING = 0.5
 local FELT_GRID = 4
 local FELT_LATTICE = FELT / FELT_GRID
 local FELT_SPACING = 8
+-- A colony with this much body scabs over half its wounds. Fresh ones start at 60 and nearly always do,
+-- big ones hardly ever.
+local SCAB_HALF = 200
+-- How many strands deep a scab creeps from a wound that held no body. A wound holding SCAB_TORN body
+-- halves that, and a full strand (4) only scabs the strands right next to it.
+local SCAB_REACH = 4
+local SCAB_TORN = 1
+-- Seconds a fresh scab can't be grown from while it sets. Shooting the tip of a chase buys a moment.
+local SCAB_FLINCH = 3
+-- Seconds a scab lasts before it's plain mat again, and how often the mat looks.
+local SCAB_HEAL = 45
+local HEAL_CHECK = 1
 
 Mat.STEP = STEP
 Mat.FELT = FELT
@@ -35,7 +49,7 @@ Mat.FUSE = FUSE
 
 function EvilFungus.NewMat()
 	return setmetatable({ nodes = {}, count = 0, cells = {}, cellCount = 0, full = {}, air = {}, burning = {}, woven = {}, wovenCount = 0,
-		settled = {}, settledCount = 0, felt = {}, sleeping = 0, nextId = 1 }, Mat)
+		settled = {}, settledCount = 0, felt = {}, sleeping = 0, nextId = 1, scabs = {} }, Mat)
 end
 
 local function Key(ix, iy, iz)
@@ -93,9 +107,8 @@ end
 -- from a dense spore is dense itself, so the mat-wide flag stands in for the per-strand one.
 function Mat:Add(pos, normal, height, hidden, dense)
 	if dense == nil then dense = self.dense end
-	-- Hardening off means nothing new comes out dense, however it got asked for. Strands already dense stay that
-	-- way: the client only ever hears about a strand turning dense, never back, so turning it off only stops it
-	-- spreading until the map reloads.
+	-- Hardening off means nothing new comes out dense, however it got asked for. Scabs already there heal on
+	-- the next sweep, see Heal.
 	if dense and EvilFungus.Setting("dense") <= 0 then dense = nil end
 	local node = { pos = pos, normal = normal, m = 0, edges = {}, air = height and true or nil, height = height or 0, born = CurTime(), hidden = hidden or nil, dense = dense or nil }
 	Unpack(node)
@@ -145,6 +158,8 @@ function Mat:Absorb(other)
 	self.sleeping = (self.sleeping or 0) + (other.sleeping or 0)
 	other.sleeping = 0
 	for node in pairs(other.settled) do self.settled[node] = true end
+	for node in pairs(other.scabs) do self.scabs[node] = true end
+	other.scabs = {}
 	-- Every patch's cell, including patches asleep inside a run, which aren't counted as settled themselves.
 	for cell, set in pairs(other.felt) do
 		local mine = self.felt[cell] or {}
@@ -231,26 +246,73 @@ function Mat:Remove(node)
 	if node.sleepers and not node.waking then Bury(self, node) end
 end
 
--- Dense only ever turns on, so the client hears about it once.
-local function SetDense(node)
-	node.dense = true
+-- healAt is when it goes back to plain. Without one it stays dense.
+-- Veins already thick through it choke down to scar width straight away. Left to decay they'd take minutes,
+-- and a scabbed branch would keep feeding a chase at full speed.
+local function SetDense(self, node, healAt)
+	node.dense, node.healAt = true, healAt
+	if healAt then self.scabs[node] = true end
 	if EvilFungus.Net and not node.hidden then EvilFungus.Net.Dense(node) end
+	for _, e in ipairs(node.edges) do
+		if e.D > SCAR_D then
+			e.D = SCAR_D
+			if EvilFungus.Net then EvilFungus.Net.Touch(e) end
+		end
+	end
 end
 
 -- Hardens this strand. A settled patch hardens with every strand asleep under it, so they wake up dense.
 function Mat:Harden(node)
 	if node.dense or node.burn or node.dead and not node.asleep then return end
 	if EvilFungus.Setting("dense") <= 0 then return end
-	SetDense(node)
+	local now = CurTime()
+	node.scabAt = now
+	SetDense(self, node, now + SCAB_HEAL)
 	for _, sleeper in ipairs(node.sleepers or {}) do self:Harden(sleeper) end
 end
 
--- A strand torn out of the mat hardens what's still joined to it: every strand connected to the spot it
--- came from turns dense, body or not. Fire is the exception, and its caller doesn't ask for this when a
--- strand burns.
-function Mat:Densify(node)
-	for _, e in ipairs(node.edges) do
-		self:Harden(e.a == node and e.b or e.a)
+function Mat.Flinching(node)
+	return node.scabAt and CurTime() - node.scabAt < SCAB_FLINCH
+end
+
+-- Scabs go back to plain mat once they've healed, or all at once when hardening is turned off.
+function Mat:Heal(now)
+	if now < (self.nextHeal or 0) or not next(self.scabs) then return end
+	self.nextHeal = now + HEAL_CHECK
+	local off = EvilFungus.Setting("dense") <= 0
+	for node in pairs(self.scabs) do
+		if node.dead and not node.asleep then
+			self.scabs[node] = nil
+		elseif off or now >= node.healAt then
+			self.scabs[node] = nil
+			node.dense, node.healAt, node.scabAt = nil, nil, nil
+			if EvilFungus.Net and not node.hidden then EvilFungus.Net.Dense(node) end
+		end
+	end
+end
+
+-- A strand torn out of the mat can scab over, spreading out from the wound along the strands joined to it.
+-- A young colony needs that to survive, an established one has outgrown it, so the bigger the colony's body
+-- the rarer the scab. The scab creeps further the less body the torn strand held, so shooting empty tendrils
+-- armours them and hitting the body is what pays.
+-- Fire is the exception, and its caller doesn't ask for this when a strand burns.
+function Mat:Densify(node, body)
+	if math.random() >= 1 / (1 + body / SCAB_HALF) then return end
+	local hops = math.max(1, math.floor(SCAB_REACH / (1 + node.m / SCAB_TORN) + 0.5))
+	local seen, ring = { [node] = true }, { node }
+	for _ = 1, hops do
+		local nextRing = {}
+		for _, from in ipairs(ring) do
+			for _, e in ipairs(from.edges) do
+				local other = e.a == from and e.b or e.a
+				if not seen[other] and not other.dead and not other.burn then
+					seen[other] = true
+					self:Harden(other)
+					nextRing[#nextRing + 1] = other
+				end
+			end
+		end
+		ring = nextRing
 	end
 end
 
@@ -272,8 +334,14 @@ function Mat:Linked(a, b)
 	return false
 end
 
+-- Scar tissue: a vein into a dense strand never thickens past SCAR_D, so body only crawls through a scab.
+local function MaxD(e)
+	return (e.a.dense or e.b.dense) and SCAR_D or D_MAX
+end
+
 function Mat:Link(a, b, now, D)
 	local e = { a = a, b = b, len = math.max(1, a.pos:Distance(b.pos)), D = D or D_FLOOR, t = now }
+	e.D = math.min(e.D, MaxD(e))
 	a.edges[#a.edges + 1] = e
 	b.edges[#b.edges + 1] = e
 	if EvilFungus.Net and not (a.hidden or b.hidden) then EvilFungus.Net.Edge(e) end
@@ -290,7 +358,7 @@ function Mat:Conductance(e, now)
 end
 
 function Mat:Thicken(e, flux, now)
-	e.D = math.min(D_MAX, self:Conductance(e, now) + flux * D_GAIN)
+	e.D = math.min(MaxD(e), self:Conductance(e, now) + flux * D_GAIN)
 	if EvilFungus.Net then EvilFungus.Net.Touch(e) end
 end
 
@@ -431,7 +499,7 @@ function Mat:Grow(from, dir, now, spacing, through)
 	if self:Crowded(pos, normal, spacing) and not (through and self:LeftoverOnly(pos, normal, spacing, through)) then return end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
 
-	local node = self:Add(pos, normal, nil, nil, from.dense)
+	local node = self:Add(pos, normal)
 	self:Link(from, node, now)
 	self:Near(pos, FUSE, function(other)
 		if other ~= node and other ~= from and Mat.Facing(node, other) and not self:Linked(node, other)
@@ -448,7 +516,7 @@ function Mat:Leap(from, pos, normal, now, force)
 	-- for Crowded to refuse; that proximity is what used to count as reaching it.
 	if not force and self:Crowded(pos, normal) then return end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
-	local node = self:Add(pos, normal, nil, nil, from.dense)
+	local node = self:Add(pos, normal)
 	self:Link(from, node, now)
 	self:Near(pos, FUSE, function(other)
 		if other ~= node and other ~= from and Mat.Facing(node, other) and not self:Linked(node, other)
@@ -469,7 +537,7 @@ function Mat:Rise(from, dir, now)
 	if self:Crowded(pos, from.normal) then return end
 	if bit.band(util.PointContents(pos), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
 
-	local node = self:Add(pos, from.normal, from.height + 1, nil, from.dense)
+	local node = self:Add(pos, from.normal, from.height + 1)
 	self:Link(from, node, now)
 	return node
 end
@@ -515,11 +583,14 @@ end
 -- exactly as they were, and the patch standing in for them is hidden. Without it they're gone for good and
 -- the client gets the patch instead.
 local function FoldOne(self, list, cell, now, keep)
-	local inside, m, cx, cy, cz, nx, ny, nz, dense = {}, 0, 0, 0, 0, 0, 0, 0, 0
+	local inside, m, cx, cy, cz, nx, ny, nz, dense, healAt = {}, 0, 0, 0, 0, 0, 0, 0, 0, 0
 	for _, node in ipairs(list) do
 		inside[node] = true
 		m = m + node.m
-		if node.dense then dense = dense + 1 end
+		if node.dense then
+			dense = dense + 1
+			healAt = math.max(healAt, node.healAt or 0)
+		end
 		cx, cy, cz = cx + node.x, cy + node.y, cz + node.z
 		local a, b, c = node.normal:Unpack()
 		nx, ny, nz = nx + a, ny + b, nz + c
@@ -575,8 +646,8 @@ local function FoldOne(self, list, cell, now, keep)
 
 	local felt = self:Felt(pos, normal, cell, n, keep and list or nil)
 	-- A patch is as hard as most of what it stands in for. Without keep the strands are gone, so this is all
-	-- that's left of their hardness.
-	if dense * 2 > n and not felt.dense then SetDense(felt) end
+	-- that's left of their hardness. It heals with the last of their scabs.
+	if dense * 2 > n and not felt.dense then SetDense(self, felt, healAt > 0 and healAt or nil) end
 	if keep then
 		for _, node in ipairs(list) do node.patch = felt end
 	end
@@ -638,7 +709,7 @@ function Mat:Bud(felt, dir, now)
 	local pos, normal = self:Walk({ pos = rim, normal = n }, dir)
 	if not pos or self:Crowded(pos, normal) then return end
 	if bit.band(util.PointContents(pos + normal * 2), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return end
-	local node = self:Add(pos, normal, nil, nil, felt.dense)
+	local node = self:Add(pos, normal)
 	self:Link(felt, node, now)
 	return node
 end
@@ -894,6 +965,7 @@ for colony in pairs(EvilFungus.Colonies or {}) do
 	if mat and not mat.settledCount then mat.settledCount = table.Count(mat.settled) end
 	if mat and not mat.cellCount then mat.cellCount = table.Count(mat.cells) end
 	if mat and not mat.sleeping then mat.sleeping = 0 end
+	if mat and not mat.scabs then mat.scabs = {} end
 	for _, node in pairs(mat and mat.nodes or {}) do
 		if not node.nx then Unpack(node) end
 		node.height = node.height or 0

@@ -35,6 +35,8 @@ local BURN_GAP = 0.1
 local BODY_REACH = 24
 local FEAR_PAD = 96
 local RETREAT_MAX = 12
+-- How hot a strand next to a burning one feels. A fire entity right on top of a strand is 1.
+local WARM = 0.5
 
 util.AddNetworkString("EvilFungusBurn")
 
@@ -115,7 +117,7 @@ end
 local function Kill(colony, node, scorch)
 	if node.dead then return end
 	-- Fire eats a strand away clean. Anything else tears it out, and what's left joined to the spot hardens.
-	if not node.burn then colony.Mat:Densify(node) end
+	if not node.burn then colony.Mat:Densify(node, colony.Body or 0) end
 	if scorch and math.random() < SCORCH then
 		util.Decal("SmallScorch", node.pos + node.normal * 8, node.pos - node.normal * 8)
 	end
@@ -193,11 +195,32 @@ local function Heat(pos, radius)
 	end
 end
 
+-- Strands next to the mat's own fire feel it too, so body pulls away before the flames get there.
+local function Smoulder()
+	for colony in pairs(EvilFungus.Colonies or {}) do
+		local mat = IsValid(colony) and not colony.Absorbed and colony.Mat
+		if mat and next(mat.burning) then
+			for node in pairs(mat.burning) do
+				if not node.dead then
+					for _, e in ipairs(node.edges) do
+						local other = e.a == node and e.b or e.a
+						if not other.burn and WARM > (other.heat or 0) then
+							other.heat = WARM
+							hot[other] = mat
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
 local function Retreat()
 	local pulled = 0
 	for node, mat in pairs(hot) do
 		if pulled >= RETREAT_MAX then return end
-		if not node.dead and not node.burn and #node.edges == 1 then
+		-- A scab can't burn, so it stays put and keeps its body.
+		if not node.dead and not node.burn and not node.dense and #node.edges == 1 then
 			local e = node.edges[1]
 			local into = e.a == node and e.b or e.a
 			if not into.burn and (into.heat or 0) < node.heat then
@@ -262,6 +285,7 @@ local function Scan(now)
 		Catch(f[1], f[2], now, f[3])
 		Heat(f[1], f[2])
 	end
+	Smoulder()
 	Retreat()
 end
 

@@ -93,9 +93,13 @@ function EvilFungus.Speed(ent)
 	return math.max(speed, ent.EvilFungusMoved)
 end
 
+local GetTable = FindMetaTable("Entity").GetTable
+
+-- Asked of every host every tick, so the fields are read off the entity's table without going through its metatable.
 function EvilFungus.CrawlerHas(ent)
 	if not EvilCrawler then return false end
-	if ent.EvilCrawlerVictim or IsValid(ent.EvilCrawlerOwner) then return true end
+	local t = GetTable(ent)
+	if t.EvilCrawlerVictim or IsValid(t.EvilCrawlerOwner) then return true end
 	if ent:IsPlayer() then return EvilCrawler.Holder and EvilCrawler.Holder(ent) and true or false end
 	local ply = EvilCrawler.Faker and EvilCrawler.Faker(ent)
 	return ply and (ply.EvilCrawlerVictim or EvilCrawler.Holder and EvilCrawler.Holder(ply)) and true or false

@@ -350,12 +350,23 @@ local function Grounded(ent)
 	return util.TraceLine({ start = center, endpos = Vector(center.x, center.y, mins.z - SHAKE_GAP), filter = ent, mask = MASK_SOLID }).Hit
 end
 
+-- The shake scan asks these of everything near the mat, so they're called straight off the metatable.
+local ENTITY = FindMetaTable("Entity")
+local GetMoveType, GetParent, GetTable = ENTITY.GetMoveType, ENTITY.GetParent, ENTITY.GetTable
+-- Whether something walks or drives, which never changes for an entity, so each answer is kept.
+local mover = setmetatable({}, { __mode = "k" })
+
 -- How hard something shakes the ground it's moving along. Faster is harder, and a can rolling past is quieter than a car.
 local function Shaking(ent)
+	local moves = mover[ent]
+	if moves == nil then
+		moves = ent:IsPlayer() or ent:IsNPC() or ent:IsNextBot() or ent:IsVehicle()
+		mover[ent] = moves
+	end
 	local heavy
-	if ent:IsPlayer() or ent:IsNPC() or ent:IsNextBot() or ent:IsVehicle() then
+	if moves then
 		heavy = 1
-	elseif ent:GetMoveType() == MOVETYPE_VPHYSICS and not ent.EvilFungusSleeper and not IsValid(ent:GetParent()) then
+	elseif GetMoveType(ent) == MOVETYPE_VPHYSICS and not GetTable(ent).EvilFungusSleeper and not IsValid(GetParent(ent)) then
 		local phys = ent:GetPhysicsObject()
 		if not IsValid(phys) or phys:IsAsleep() then return 0 end
 		heavy = Lerp(math.Clamp(Kilos(ent) / LANDING_KG, 0, 1), LANDING[1], LANDING[2])

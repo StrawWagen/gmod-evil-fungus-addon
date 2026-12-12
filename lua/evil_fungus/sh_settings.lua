@@ -45,7 +45,7 @@ EvilFungus.SETTINGS = {
 	{ name = "burn_max", default = 60, min = 0, max = 5000, decimals = 0, label = "Fire limit",
 		help = "Most strands one fire can burn away. Everything a fire spreads to from where it first caught counts against it, and once it's used up the flames stop spreading and just burn out. At 0 a fire can take the whole mat" },
 	{ name = "dense", default = 1, min = 0, max = 1, label = "Hardened strands",
-		help = "Strands torn out, or left standing right next to one that was, harden into dense ones: they cost more body to grow from and barely take hits or fire. At 0 nothing new turns dense, though strands already dense stay that way until the map reloads" },
+		help = "Where a strand is torn out, the strands left around the wound can scab over into dense ones that barely take hits or fire. Young colonies scab nearly every wound, big ones hardly ever. Body only trickles through a scab, and it heals back to plain mat after a while. At 0 nothing new turns dense and scabs heal straight away" },
 
 	-- Hunting and senses.
 	{ name = "aggression", default = 1, min = 0, max = 20, decimals = 2, label = "Aggression",

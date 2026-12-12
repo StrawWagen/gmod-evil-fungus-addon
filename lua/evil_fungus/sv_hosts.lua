@@ -98,6 +98,7 @@ local GRAB_SOUND = "npc/barnacle/barnacle_bark%d.wav"
 local BURST_SOUNDS = { "physics/flesh/flesh_bloody_break.wav", "npc/antlion_grub/squashed.wav" }
 local EYE_FLAGS = 65536 + 131072
 local WATER = bit.bor(CONTENTS_WATER, CONTENTS_SLIME)
+local vecZero = Vector(0, 0, 0)
 
 local PARTS = {
 	{ "pelvis", { "pelvis", "hips" } },
@@ -184,26 +185,48 @@ local function Rig(rag)
 	return rig
 end
 
+-- A host's physics objects are fetched once and kept, since every host asks for a dozen of them a tick.
+-- A ragdoll keeps the same ones for life, so only one gone invalid is fetched again.
 local function Part(h, key)
+	local parts = h.parts
+	if not parts then
+		parts = {}
+		h.parts = parts
+	end
+	local phys = parts[key]
+	if phys and IsValid(phys) then return phys end
 	local i = h.rig.phys[key]
 	if not i then return end
-	local phys = h.rag:GetPhysicsObjectNum(i)
-	if IsValid(phys) then return phys end
+	phys = h.rag:GetPhysicsObjectNum(i)
+	if IsValid(phys) then
+		parts[key] = phys
+		return phys
+	end
 end
+
+-- ComputeShadowControl reads this and keeps nothing, so one table is refilled for every push.
+local shadow = { maxangular = 0, maxangulardamp = 0, dampfactor = DAMP, teleportdistance = 0 }
 
 local function Push(h, key, pos, arrive, speed, dt)
 	local phys = Part(h, key)
 	if not phys then return end
 	phys:Wake()
-	phys:ComputeShadowControl({
-		secondstoarrive = arrive, pos = pos, angle = phys:GetAngles(),
-		maxspeed = speed, maxspeeddamp = speed * 2, maxangular = 0, maxangulardamp = 0,
-		dampfactor = DAMP, teleportdistance = 0, deltatime = dt,
-	})
+	shadow.secondstoarrive, shadow.pos, shadow.angle = arrive, pos, phys:GetAngles()
+	shadow.maxspeed, shadow.maxspeeddamp, shadow.deltatime = speed, speed * 2, dt
+	phys:ComputeShadowControl(shadow)
 end
 
+-- Players, NPCs and ragdolls don't block a host's footing. What an entity is never changes, and the engine asks
+-- this of everything a trace passes through, so each answer is kept. Sleepers are ragdolls, so they're covered.
+local solid = setmetatable({}, { __mode = "k" })
+
 local function Solid(ent)
-	return not (ent:IsPlayer() or ent:IsNPC() or ent:GetClass() == "prop_ragdoll" or ent.EvilFungusSleeper)
+	local v = solid[ent]
+	if v == nil then
+		v = not (ent:IsPlayer() or ent:IsNPC() or ent:GetClass() == "prop_ragdoll")
+		solid[ent] = v
+	end
+	return v
 end
 
 local function Floor(pos, depth)
@@ -348,7 +371,7 @@ local function Collapse(h)
 	SafeRemoveEntity(h.eye)
 	if not IsValid(rag) then return end
 	rag:SetNW2Int(EvilFungus.STAGE_VAR, SPENT)
-	rag:SetNW2Vector(EvilFungus.ANCHOR_VAR, vector_origin)
+	rag:SetNW2Vector(EvilFungus.ANCHOR_VAR, vecZero)
 	rag.EvilFungusSleeper = nil
 	rag.DoNotDuplicate = nil
 	rag.EvilFungusSpent = true
@@ -401,7 +424,7 @@ local function Step(h, side, sign, f, r, now, k)
 	local otherHome = h.root - r * (sign * rig.hip)
 	local otherAway = Vector(other.at.x - otherHome.x, other.at.y - otherHome.y, 0):Length()
 	if away > rig.stride * 0.5 and away >= otherAway then
-		local vel = h.vel or vector_origin
+		local vel = h.vel or vecZero
 		local speed = vel:Length()
 		local time, to = STEP_TIME, home
 		if speed > 1 then

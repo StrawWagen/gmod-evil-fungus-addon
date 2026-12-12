@@ -2,7 +2,6 @@ local CONSUMING, KEPT, HOST, SPENT = EvilFungus.CONSUMING, EvilFungus.KEPT, Evil
 
 local SCAN = 0.5
 local RANGE = 4000
-local FIBER_RANGE = 1800
 local BATCH = 2500
 local STATIC_QUADS = 8000
 local REBUILD = 2
@@ -55,6 +54,23 @@ local TETHER_SIDES = 6
 local TETHER_R = { 3, 1.6 }
 local TETHER_SAG = 0.15
 local LIGHT_EVERY = 0.5
+
+-- How much of a sleeper is drawn, by how many pixels one unit looks across where it lies. See Evil.Band
+-- Fibers are under half a unit wide and wires about one, limbs and the vein several, so each row drops what's
+-- gone under a pixel there. Past the last one even the limbs are, and nothing is drawn.
+-- wireStep draws every so many wires, sides caps every tube's sides.
+local LOD = {
+	{ px = 2.5, fibers = true, wireStep = 1, tendrils = true, beads = true, sides = 6 },
+	{ px = 0.6, fibers = false, wireStep = 2, tendrils = true, beads = false, sides = 4 },
+	{ px = 0.1, fibers = false, wireStep = false, tendrils = false, beads = false, sides = 3 },
+	{ px = 0, hidden = true },
+}
+-- How far a sleeper's shapes reach from its origin, for telling whether it's on screen. A host's tether can run
+-- much further, up to its perch, and isn't counted.
+local SLEEPER_REACH = 64
+
+-- The row of LOD the sleeper whose shapes are being built is drawn at. Set per ragdoll before its shapes are built.
+local lod = LOD[1]
 
 local LIMB_SIDES = 6
 -- Rounded ends, as how far past the joint and how wide, so a part's ends close over and the joints run together.
@@ -125,7 +141,7 @@ end
 
 local function Shape(shapes, pts, radii, up, sides, r, g, b, light)
 	if #pts >= 2 then
-		shapes[#shapes + 1] = { pts = pts, radii = radii, up = up, sides = sides, r = r, g = g, b = b, light = light }
+		shapes[#shapes + 1] = { pts = pts, radii = radii, up = up, sides = math.min(sides, lod.sides), r = r, g = g, b = b, light = light }
 	end
 end
 
@@ -160,6 +176,7 @@ local function Holes(rag, c, up)
 end
 
 local function Fibers(shapes, rag, c, nest, up, t, now, light)
+	if not lod.fibers then return end
 	local seed = rag:EntIndex()
 	for h, hole in ipairs(c.whole and {} or Holes(rag, c, up)) do
 		for j = 1, FIBERS_PER_HOLE do
@@ -194,11 +211,11 @@ end
 -- Thicker strands thrown over the body from one side to the other, more of them the longer it's had them.
 local function Wires(shapes, rag, c, nest, up, t, light, S)
 	local limbs = c.limbs
-	if #limbs == 0 then return end
+	if #limbs == 0 or not lod.wireStep then return end
 	local seed = rag:EntIndex()
 	local consumed = rag:GetNW2Float(EvilFungus.CONSUMED_VAR, 0)
 	local span = math.max(1, EvilFungus.Setting("consume_time")) / EvilFungus.TimeScale()
-	for i = 1, WIRES do
+	for i = 1, WIRES, lod.wireStep do
 		local age = t
 		if i > WIRES_AT_ONCE then age = (consumed - (i - WIRES_AT_ONCE) / (WIRES - WIRES_AT_ONCE)) * span end
 		if age <= 0 then break end
@@ -244,6 +261,7 @@ local function Vein(shapes, rag, c, nest, up, now, light, S)
 	local r, g, b = Mix(S.BODY_THIN, S.BODY_THICK, 0.6)
 	Shape(shapes, pts, radii, up, VEIN_SIDES, r, g, b, light)
 
+	if not lod.beads then return end
 	for j = 0, BEADS - 1 do
 		local t = (now * BEAD_SPEED + j / BEADS) % 1
 		local s0 = math.max(0, t - BEAD_LENGTH)
@@ -286,7 +304,7 @@ end
 
 local function Tendrils(shapes, rag, c, now, light, S)
 	local limbs = c.limbs
-	if #limbs == 0 then return end
+	if #limbs == 0 or not lod.tendrils then return end
 	local seed = rag:EntIndex()
 	for i = 1, TENDRILS do
 		local limb = limbs[1 + math.floor(Rand(seed, i, 21) * #limbs)]
@@ -402,7 +420,17 @@ local function Frame(rag, S)
 	return nest, up, S.Light(spot)
 end
 
-EvilFungus.DrawPass("EvilFungusSleepers", function()
+-- The LOD row a sleeper draws at, nil when none of it would show. Mirrors and cameras see somewhere other than the
+-- player, so they skip the screen check and go by distance alone.
+local function Detail(rag, pos, main)
+	local x, y, z = pos:Unpack()
+	if main and not Evil.OnScreen(x, y, z, SLEEPER_REACH) then return nil end
+	local row = Evil.Band(rag, Evil.PixelsAt(x, y, z, 1), LOD)
+	if row.hidden then return nil end
+	return row
+end
+
+EvilFungus.DrawPass("EvilFungusSleepers", function(main)
 	local S = EvilFungus.Strands
 	if not S then return end
 	local started = SysTime()
@@ -422,7 +450,13 @@ EvilFungus.DrawPass("EvilFungusSleepers", function()
 	local eye = EyePos()
 	local shapes, denseShapes = {}, {}
 	for _, rag in ipairs(sleepers) do
-		local d2 = IsValid(rag) and rag:GetPos():DistToSqr(eye)
+		-- A dormant ragdoll is out of the server's sight, its bones are wherever they were last sent.
+		local pos = IsValid(rag) and not rag:IsDormant() and rag:GetPos()
+		local d2 = pos and pos:DistToSqr(eye)
+		if d2 and d2 < RANGE * RANGE then
+			lod = Detail(rag, pos, main)
+			if not lod then d2 = nil end
+		end
 		local stage = d2 and rag:GetNW2Int(EvilFungus.STAGE_VAR, 0)
 		local dense = d2 and rag:GetNW2Bool(EvilFungus.DENSE_VAR, false) or false
 		local bucket = dense and denseShapes or shapes
@@ -442,13 +476,12 @@ EvilFungus.DrawPass("EvilFungusSleepers", function()
 				local c = Cache(rag)
 				rag:SetupBones()
 				local t = clock - rag:GetNW2Float(EvilFungus.SINCE_VAR, clock)
-				local close = d2 < FIBER_RANGE * FIBER_RANGE
 
 				if stage == KEPT then
 					local consumed = rag:GetNW2Float(EvilFungus.CONSUMED_VAR, 0)
 					local growing = consumed < 1 or (rag.EvilFungusBakedK or 0) < 1 or t < WIRE_GROW + 1
 					local stale = clock - (rag.EvilFungusBakedAt or 0) > REBUILD
-					if not rag.EvilFungusMesh or rag.EvilFungusBakedDense ~= dense or growing and stale then
+					if not rag.EvilFungusMesh or rag.EvilFungusBakedDense ~= dense or rag.EvilFungusBakedLod ~= lod or growing and stale then
 						local static = {}
 						Limbs(static, rag, c, up, light, S)
 						Wires(static, rag, c, nest, up, t, light, S)
@@ -457,12 +490,13 @@ EvilFungus.DrawPass("EvilFungusSleepers", function()
 						rag.EvilFungusBakedAt = clock
 						rag.EvilFungusBakedK = consumed
 						rag.EvilFungusBakedDense = dense
+						rag.EvilFungusBakedLod = lod
 					end
 					if rag.EvilFungusMesh then rag.EvilFungusMesh:Draw() end
 					Vein(bucket, rag, c, nest, up, now, light, S)
 				else
 					if stage == CONSUMING then
-						if close then Fibers(bucket, rag, c, nest, up, t, now, light) end
+						Fibers(bucket, rag, c, nest, up, t, now, light)
 						Wires(bucket, rag, c, nest, up, t, light, S)
 						Vein(bucket, rag, c, nest, up, now, light, S)
 					end

@@ -4,17 +4,18 @@ local old = EvilFungus.Client
 if old then
 	for _, chunk in pairs(old.chunks) do
 		if chunk.mesh then chunk.mesh:Destroy() end
-		if chunk.lod1 then chunk.lod1:Destroy() end
+		if chunk.ribbons then chunk.ribbons:Destroy() end
 		if chunk.denseMesh then chunk.denseMesh:Destroy() end
-		if chunk.denseLod1 then chunk.denseLod1:Destroy() end
+		if chunk.denseRibbons then chunk.denseRibbons:Destroy() end
 		if chunk.webMesh then chunk.webMesh:Destroy() end
-		chunk.mesh, chunk.lod1, chunk.denseMesh, chunk.denseLod1, chunk.webMesh, chunk.webSheets, chunk.count = nil, nil, nil, nil, nil, nil, 0
+		chunk.mesh, chunk.ribbons, chunk.denseMesh, chunk.denseRibbons, chunk.webMesh, chunk.webSheets, chunk.count = nil, nil, nil, nil, nil, nil, 0
 	end
 	for _, cell in pairs(old.cells or {}) do
-		if cell.far then cell.far:Destroy() end
-		if cell.farDense then cell.farDense:Destroy() end
+		if cell.ribbons then cell.ribbons:Destroy() end
+		if cell.denseRibbons then cell.denseRibbons:Destroy() end
 		if cell.farWeb then cell.farWeb:Destroy() end
-		cell.far, cell.farDense, cell.farWeb = nil, nil, nil
+		if cell.stain then cell.stain:Destroy() end
+		cell.ribbons, cell.denseRibbons, cell.farWeb, cell.stain = nil, nil, nil, nil
 	end
 	for _, cell in pairs(old.bodyCells or {}) do
 		if cell.bodyMesh then cell.bodyMesh:Destroy() end
@@ -49,7 +50,7 @@ local function CellAt(x, y, z)
 	local cell = M.cells[key]
 	if not cell then
 		-- A chunk is filed by its middle, so the cell's own edges are overshot by half the biggest chunk, plus REACH.
-		cell = { key = key, chunks = {}, dirty = true, farStale = true,
+		cell = { key = key, chunks = {}, dirty = true,
 			cx = (ix + 0.5) * CELL, cy = (iy + 0.5) * CELL, cz = (iz + 0.5) * CELL, R = CELL * 0.866 + SETTLED_CHUNK * 0.866 + REACH }
 		M.cells[key] = cell
 	end
@@ -63,7 +64,7 @@ local function ChunkAt(pos, size)
 	local chunk = M.chunks[key]
 	if not chunk then
 		local cx, cy, cz = (ix + 0.5) * size, (iy + 0.5) * size, (iz + 0.5) * size
-		chunk = { key = key, edges = {}, patches = {}, count = 0, settled = size ~= CHUNK or nil,
+		chunk = { key = key, edges = {}, patches = {}, count = 0, settled = size ~= CHUNK or nil, size = size,
 			cx = cx, cy = cy, cz = cz, R = size * 0.866 + REACH, cell = CellAt(cx, cy, cz) }
 		chunk.cell.chunks[chunk] = true
 		chunk.cell.dirty = true
@@ -80,6 +81,9 @@ function M.Stale(chunk, delay)
 	if chunk.settled then delay = math.max(delay, SETTLED_DELAY) end
 	chunk.due = math.min(chunk.due or math.huge, RealTime() + delay)
 	M.due[chunk] = true
+	-- Ribbons are built straight from the strands, near or not, so they're out of date as soon as the strands are.
+	chunk.ribbonsStale = true
+	chunk.cell.ribbonsStale, chunk.cell.stainStale = true, true
 end
 
 -- A chunk with nothing left in it is forgotten, and its cell too once it's empty.
@@ -87,18 +91,19 @@ function M.DropChunk(chunk)
 	M.chunks[chunk.key] = nil
 	M.due[chunk] = nil
 	if chunk.mesh then chunk.mesh:Destroy() end
-	if chunk.lod1 then chunk.lod1:Destroy() end
+	if chunk.ribbons then chunk.ribbons:Destroy() end
 	if chunk.denseMesh then chunk.denseMesh:Destroy() end
-	if chunk.denseLod1 then chunk.denseLod1:Destroy() end
+	if chunk.denseRibbons then chunk.denseRibbons:Destroy() end
 	if chunk.webMesh then chunk.webMesh:Destroy() end
-	chunk.mesh, chunk.lod1, chunk.denseMesh, chunk.denseLod1, chunk.webMesh, chunk.webSheets = nil, nil, nil, nil, nil, nil
+	chunk.mesh, chunk.ribbons, chunk.denseMesh, chunk.denseRibbons, chunk.webMesh, chunk.webSheets = nil, nil, nil, nil, nil, nil
 	local cell = chunk.cell
 	cell.chunks[chunk] = nil
-	cell.dirty, cell.farStale, cell.webStale = true, true, true
+	cell.dirty, cell.ribbonsStale, cell.stainStale, cell.webStale = true, true, true, true
 	if next(cell.chunks) == nil then
-		if cell.far then cell.far:Destroy() end
-		if cell.farDense then cell.farDense:Destroy() end
+		if cell.ribbons then cell.ribbons:Destroy() end
+		if cell.denseRibbons then cell.denseRibbons:Destroy() end
 		if cell.farWeb then cell.farWeb:Destroy() end
+		if cell.stain then cell.stain:Destroy() end
 		M.cells[cell.key] = nil
 	end
 end
@@ -203,13 +208,14 @@ net.Receive("EvilFungusBody", function()
 	end
 end)
 
--- A strand torn out hardens its neighbours, so the server names whichever strands turned dense. Their
--- chunks are built again in the brown-red, and the body cells that hold them too.
+-- A strand torn out can scab its neighbours dense, and scabs heal back to plain, so the server names whichever
+-- strands changed. Their chunks are built again in the right skin, and the body cells that hold them too.
 net.Receive("EvilFungusDense", function()
 	for _ = 1, net.ReadUInt(12) do
-		local node = M.nodes[net.ReadUInt(24)]
-		if node and not node.dense then
-			node.dense = true
+		local node, dense = M.nodes[net.ReadUInt(24)], net.ReadBool() or nil
+		if node and node.dense ~= dense then
+			node.dense = dense
+			if node.chunk then M.Stale(node.chunk, GROWN) end
 			for _, e in ipairs(node.edges) do
 				if e.chunk then M.Stale(e.chunk, GROWN) end
 				if e.bodyCell then e.bodyCell.bodyBuilt = nil end

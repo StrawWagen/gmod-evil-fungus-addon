@@ -31,10 +31,28 @@ local WIGGLE = 0.12
 local MAX_RANGE = 16000
 -- Cameras and mirrors can't be assumed to share the player's zoom, so they get this flat range and full detail.
 local LEGACY_RANGE = 6000
--- Past the distance where strands under TIER_MIN are thinner than a pixel, a chunk draws only its thicker ones.
--- Past the same for FAR_LEVEL, a whole cell draws one merged mesh of just its veins.
-local TIER_MIN = 4
-local FAR_LEVEL = 9
+-- Past the depth where strands under RIBBON_LEVEL are thinner than a pixel, a chunk draws every strand as a flat
+-- ribbon instead of a tube. Past the same for MERGE_LEVEL, a cell draws its chunks' ribbons as one merged mesh.
+-- Nothing is dropped on the way, every strand is drawn as something until the whole cell is gone.
+local RIBBON_LEVEL = 4
+local MERGE_LEVEL = 9
+-- Seconds between rebuilds of a cell's merged ribbons, so a colony growing far off isn't rebuilt every frame.
+local RIBBON_EVERY = 0.5
+-- Past the merge line a cell also draws a stain under its ribbons: its strands binned into squares STAIN_GRID
+-- across, one web-textured quad per square. Strands that far are under a pixel, so a stain is what a covered
+-- stretch really looks like, and it lasts as far as the view goes instead of a whole cell popping off at once.
+local STAIN_GRID = 32
+local STAIN_LIFT = 2
+-- The web texture is far paler than the strands' own, so the stain is darkened this much to sit with the ribbons.
+local STAIN_SHADE = 0.4
+-- Under this quality, merged cells hidden behind something are found with an occlusion test and skipped.
+-- It runs rarely, so a cell coming out from behind a building can take up to OCCLUDE_EVERY to show.
+local OCCLUDE_BELOW = 0.35
+local OCCLUDE_EVERY = 0.75
+-- A test's answer comes a frame late, so each one runs this many frames in a row and keeps the last.
+local OCCLUDE_FRAMES = 2
+-- Units a ribbon sits above a tube's lift. Seen from this far, the depth buffer is too coarse for any less.
+local RIBBON_LIFT = 1
 local LOD_SLACK = 0.12
 local LAZY_MS = 1
 local BUILD_MS = 1.5
@@ -82,6 +100,17 @@ local WEB = CreateMaterial("evil_fungus_web", "UnlitGeneric", {
 	["$alphatest"] = 1,
 	["$alphatestreference"] = 0.5,
 	["$nocull"] = 1,
+})
+-- The web sheets' look, for a cell's stain. $decal biases it toward the camera, since it's seen from so far that
+-- a few units of lift lose to the depth buffer.
+-- Blended, not alpha tested: far off the texture's small mips average its threads into the gaps, and an alpha test
+-- would drop the whole stain at once. Blended, it just fades.
+local STAIN = CreateMaterial("evil_fungus_stain_blended", "UnlitGeneric", {
+	["$basetexture"] = "evil_fungus/web",
+	["$vertexcolor"] = 1,
+	["$translucent"] = 1,
+	["$nocull"] = 1,
+	["$decal"] = 1,
 })
 
 local cv_stats = CreateClientConVar("evil_fungus_stats", "0", false, false, "Show how much of the fungus is being drawn. evil_cost shows how long it takes")
@@ -142,20 +171,21 @@ end
 -- Meshes built before a reload may be in another vertex format, so everything is rebuilt.
 for _, chunk in pairs(EvilFungus.Client and EvilFungus.Client.chunks or {}) do
 	if chunk.mesh then chunk.mesh:Destroy() end
-	if chunk.lod1 then chunk.lod1:Destroy() end
+	if chunk.ribbons then chunk.ribbons:Destroy() end
 	if chunk.denseMesh then chunk.denseMesh:Destroy() end
-	if chunk.denseLod1 then chunk.denseLod1:Destroy() end
+	if chunk.denseRibbons then chunk.denseRibbons:Destroy() end
 	if chunk.webMesh then chunk.webMesh:Destroy() end
 	if chunk.bodyMesh then chunk.bodyMesh:Destroy() end
 	if chunk.bodyDenseMesh then chunk.bodyDenseMesh:Destroy() end
-	chunk.mesh, chunk.lod1, chunk.denseMesh, chunk.denseLod1, chunk.webMesh, chunk.webSheets, chunk.bodyMesh, chunk.bodyDenseMesh, chunk.bodyBuilt = nil, nil, nil, nil, nil, nil, nil, nil, nil
+	chunk.mesh, chunk.ribbons, chunk.denseMesh, chunk.denseRibbons, chunk.webMesh, chunk.webSheets, chunk.bodyMesh, chunk.bodyDenseMesh, chunk.bodyBuilt = nil, nil, nil, nil, nil, nil, nil, nil, nil
 	EvilFungus.Client.Stale(chunk, 0)
 end
 for _, cell in pairs(EvilFungus.Client and EvilFungus.Client.cells or {}) do
-	if cell.far then cell.far:Destroy() end
-	if cell.farDense then cell.farDense:Destroy() end
+	if cell.ribbons then cell.ribbons:Destroy() end
+	if cell.denseRibbons then cell.denseRibbons:Destroy() end
 	if cell.farWeb then cell.farWeb:Destroy() end
-	cell.far, cell.farDense, cell.farWeb, cell.farStale, cell.webStale = nil, nil, nil, true, true
+	if cell.stain then cell.stain:Destroy() end
+	cell.ribbons, cell.denseRibbons, cell.farWeb, cell.stain, cell.webStale = nil, nil, nil, nil, true
 end
 for _, cell in pairs(EvilFungus.Client and EvilFungus.Client.bodyCells or {}) do
 	if cell.bodyMesh then cell.bodyMesh:Destroy() end
@@ -343,40 +373,97 @@ local function Radius(e)
 	return LevelRadius(e.level)
 end
 
--- A strand as a thin tube, tinted for the stone skin when it wears one. segments is for the flat LOD tubes.
-local function Veiny(e, tint, segments)
+-- A mat strand's colour before lighting, tinted for the stone skin when it wears one.
+local function StrandColour(e, tint)
 	local k = e.level / LEVELS
 	local jitter = 0.9 + 0.2 * Hash(e.eid + 7)
-	local r = Radius(e)
 	local tr, tg, tb = 1, 1, 1
 	if tint then tr, tg, tb = tint[1], tint[2], tint[3] end
-	Tube(e, r, r * TAPER, ROOT_SIDES,
-		Lerp(k, ROOT[1], VEIN[1]) * jitter * tr,
+	return Lerp(k, ROOT[1], VEIN[1]) * jitter * tr,
 		Lerp(k, ROOT[2], VEIN[2]) * jitter * tg,
-		Lerp(k, ROOT[3], VEIN[3]) * jitter * tb, segments, true)
+		Lerp(k, ROOT[3], VEIN[3]) * jitter * tb
 end
 
--- What the camera sees, copied out of Evil.GetScreen into upvalues. Vector calls per chunk per frame add up,
+-- A strand as a thin tube.
+local function Veiny(e, tint)
+	local r = Radius(e)
+	local cr, cg, cb = StrandColour(e, tint)
+	Tube(e, r, r * TAPER, ROOT_SIDES, cr, cg, cb, nil, true)
+end
+
+-- A tube's faces averaged, so ribbons aren't brighter than the tubes they stand in for.
+local RIBBON_SHADE = (1 + SHADE_LOW) * 0.5
+local ribbonAt = Vector()
+
+local function RibbonVert(x, y, z, normal, u, v, r, g, b)
+	ribbonAt:SetUnpacked(x, y, z)
+	Position(ribbonAt)
+	Normal(normal)
+	TexCoord(0, u, v)
+	Colour(r, g, b, 255)
+	Advance()
+end
+
+-- A strand as one flat quad along the surface, a third of a tube's quads. Straight, since from where ribbons
+-- are drawn a strand's bow is under a pixel. Always lays its quad, even when degenerate, since the mesh was
+-- begun for an exact count.
+local function Ribbon(e, tint)
+	local a, b = e.a, e.b
+	local na, nb = a.normal, b.normal
+	local ra = Radius(e)
+	local rb = ra * TAPER
+	local liftA, liftB = ra * LIFT + RIBBON_LIFT, rb * LIFT + RIBBON_LIFT
+	local ax, ay, az = a.pos.x + na.x * liftA, a.pos.y + na.y * liftA, a.pos.z + na.z * liftA
+	local bx, by, bz = b.pos.x + nb.x * liftB, b.pos.y + nb.y * liftB, b.pos.z + nb.z * liftB
+
+	-- Across the strand, flat along the surface both ends sit on.
+	local dx, dy, dz = bx - ax, by - ay, bz - az
+	local ux2, uy2, uz2 = na.x + nb.x, na.y + nb.y, na.z + nb.z
+	local sx, sy, sz = dy * uz2 - dz * uy2, dz * ux2 - dx * uz2, dx * uy2 - dy * ux2
+	local sl = math.sqrt(sx * sx + sy * sy + sz * sz)
+	if sl > 1e-6 then sx, sy, sz = sx / sl, sy / sl, sz / sl else sx, sy, sz = 1, 0, 0 end
+
+	local cr, cg, cb = StrandColour(e, tint)
+	local la, lb = Light(a) * RIBBON_SHADE, Light(b) * RIBBON_SHADE
+	local va = Hash(e.eid + 3)
+	local vb = va + math.sqrt(dx * dx + dy * dy + dz * dz) / (math.pi * (ra + rb) * TEX_STRETCH)
+	local ar, ag, ab = math.min(255, cr * la), math.min(255, cg * la), math.min(255, cb * la)
+	local br, bg, bb = math.min(255, cr * lb), math.min(255, cg * lb), math.min(255, cb * lb)
+	RibbonVert(ax - sx * ra, ay - sy * ra, az - sz * ra, na, 0, va, ar, ag, ab)
+	RibbonVert(ax + sx * ra, ay + sy * ra, az + sz * ra, na, 1, va, ar, ag, ab)
+	RibbonVert(bx + sx * rb, by + sy * rb, bz + sz * rb, nb, 1, vb, br, bg, bb)
+	RibbonVert(bx - sx * rb, by - sy * rb, bz - sz * rb, nb, 0, vb, br, bg, bb)
+end
+
+--[[ What the camera sees ]]
+
+-- Copied out of Evil.GetScreen into upvalues. Vector calls per chunk per frame add up,
 -- and a loop of nothing but arithmetic stays fast.
 -- Everything is judged in pixels, not units, so zooming in just stretches every limit out with it.
 local ex, ey, ez = 0, 0, 0
 local fx, fy, fz, rx, ry, rz, ux, uy, uz = 1, 0, 0, 0, 1, 0, 0, 0, 1
 local tanH, tanV, secH, secV = 1, 0.75, 1.414, 1.25
 -- pxPerUnit is how many pixels a unit is across at a depth of one unit.
--- kpx is how deep a unit of width goes before it's thinner than the pixel limit. Shrinks with Evil.Quality
-local pxPerUnit, kpx = 720, 1440
+-- depthPerWidth is how deep a unit of width goes before it's thinner than the pixel limit. Shrinks with Evil.Quality
+local pxPerUnit, depthPerWidth = 720, 1440
 -- False for views that aren't the player's own, which get a flat range and no culling.
 local framed = false
 -- The depth past which a strand of each level is thinner than the pixel limit.
-local zVis = {}
+local levelDepth = {}
+
+-- How deep something width units across can go before it's thinner than the pixel limit.
+-- Every cutoff goes through here, so they all stop at the same MAX_RANGE.
+local function SeenUntil(width)
+	return math.min(MAX_RANGE, width * depthPerWidth)
+end
 
 local function Use()
 	local s = Evil.GetScreen()
 	ex, ey, ez = s.x, s.y, s.z
 	fx, fy, fz, rx, ry, rz, ux, uy, uz = s.fx, s.fy, s.fz, s.rx, s.ry, s.rz, s.ux, s.uy, s.uz
 	tanH, tanV, secH, secV, pxPerUnit = s.tanH, s.tanV, s.secH, s.secV, s.pxPerUnit
-	kpx = pxPerUnit * Evil.Quality() / math.max(0.05, cv_pixels:GetFloat())
-	for level = 0, LEVELS do zVis[level] = math.min(MAX_RANGE, 2 * LevelRadius(level) * kpx) end
+	depthPerWidth = pxPerUnit * Evil.Quality() / math.max(0.05, cv_pixels:GetFloat())
+	for level = 0, LEVELS do levelDepth[level] = SeenUntil(2 * LevelRadius(level)) end
 	framed = cv_cull:GetBool()
 end
 
@@ -401,14 +488,6 @@ local function Depth(cx, cy, cz, radius)
 	local y = ux * dx + uy * dy + uz * dz
 	if math.abs(y) - z * tanV > radius * secV then return nil end
 	return z
-end
-
--- Strands too thin to see from here wait to be rebuilt until you're closer or zoomed in. Settled mat has webs, which show from much further.
-local function Worth(chunk)
-	if not framed or chunk.count <= 0 then return true end
-	local dx, dy, dz = chunk.cx - ex, chunk.cy - ey, chunk.cz - ez
-	local reach = next(chunk.patches) and MAX_RANGE or (chunk.dia or 2 * R_THICK) * kpx
-	return math.sqrt(dx * dx + dy * dy + dz * dz) - chunk.R <= reach
 end
 
 local function Web(node)
@@ -486,13 +565,13 @@ local function BuildMesh(quads, material, label, build)
 	return im
 end
 
--- The strands to draw from a thickness up. The thin ones inside settled mat stay hidden.
+-- The strands to draw. The thin ones inside settled mat stay hidden.
 -- dense picks only the strands wearing the stone skin, or only the ones that aren't when false.
-local function Collect(edges, minLevel, perEdge, list, quads, dense)
+local function Collect(edges, perEdge, list, quads, dense)
 	for e in pairs(edges) do
 		if #list >= MAX_CHUNK_EDGES or quads + perEdge > MAX_CHUNK_QUADS then break end
 		if (e.a.dense or e.b.dense or false) == dense
-			and e.level >= minLevel and (not (e.a.felt or e.b.felt) or e.level >= VEIN_SHOWN) then
+			and (not (e.a.felt or e.b.felt) or e.level >= VEIN_SHOWN) then
 			list[#list + 1] = e
 			quads = quads + perEdge
 		end
@@ -505,17 +584,9 @@ local function Build(chunk)
 		chunk.mesh:Destroy()
 		chunk.mesh = nil
 	end
-	if chunk.lod1 then
-		chunk.lod1:Destroy()
-		chunk.lod1 = nil
-	end
 	if chunk.denseMesh then
 		chunk.denseMesh:Destroy()
 		chunk.denseMesh = nil
-	end
-	if chunk.denseLod1 then
-		chunk.denseLod1:Destroy()
-		chunk.denseLod1 = nil
 	end
 	if chunk.webMesh then
 		chunk.webMesh:Destroy()
@@ -548,18 +619,12 @@ local function Build(chunk)
 
 	local cell = chunk.cell
 	if cell then
-		cell.dirty, cell.farStale, cell.webStale = true, true, true
+		cell.dirty, cell.webStale = true, true
 	end
-	chunk.lodStale = true
 
 	local list, dense = {}, {}
-	local quads = Collect(chunk.edges, 0, SEGMENTS * ROOT_SIDES, list, 0, false)
-	local denseQuads = Collect(chunk.edges, 0, SEGMENTS * ROOT_SIDES, dense, 0, true)
-
-	local dia = 0
-	for _, e in ipairs(list) do dia = math.max(dia, 2 * Radius(e)) end
-	for _, e in ipairs(dense) do dia = math.max(dia, 2 * Radius(e)) end
-	chunk.dia = dia
+	local quads = Collect(chunk.edges, SEGMENTS * ROOT_SIDES, list, 0, false)
+	local denseQuads = Collect(chunk.edges, SEGMENTS * ROOT_SIDES, dense, 0, true)
 
 	chunk.mesh = BuildMesh(quads, MAT, "a mat chunk", function()
 		for _, e in ipairs(list) do Veiny(e) end
@@ -570,25 +635,45 @@ local function Build(chunk)
 	end)
 end
 
--- A chunk's thinner strands are only dropped from its far mesh, and a cell's far mesh is only made, once something
--- wants to draw them, and only so long a frame. Until then, whatever's already built is drawn.
-local lazyStop = 0
+--[[ Ribbons ]]
 
-local function LazyTier(chunk)
-	if SysTime() >= lazyStop then return end
-	local list, dense = {}, {}
-	local quads = Collect(chunk.edges, TIER_MIN, ROOT_SIDES, list, 0, false)
-	local denseQuads = Collect(chunk.edges, TIER_MIN, ROOT_SIDES, dense, 0, true)
-	if chunk.lod1 then chunk.lod1:Destroy() end
-	if chunk.denseLod1 then chunk.denseLod1:Destroy() end
-	chunk.lod1 = BuildMesh(quads, MAT, "a thin mat chunk", function()
-		for _, e in ipairs(list) do Veiny(e, nil, 1) end
-	end) or false
-	chunk.denseLod1 = BuildMesh(denseQuads, DENSE, "a thin dense chunk", function()
-		for _, e in ipairs(dense) do Veiny(e, DENSE_TINT, 1) end
-	end) or false
-	chunk.lodStale = false
+-- Ribbons are built straight from the strands, never from a chunk's tubes, so a chunk too far off to have
+-- tubes still has ribbons. They're only built once something wants to draw them, and only so long a pass.
+-- Until then, whatever's already built is drawn.
+-- BuildMesh gives nil for a skin with no strands, kept as false so "built, empty" isn't rebuilt every frame.
+
+-- Seconds of building left this pass. Only the builds spend it, so the ones called last in a pass, after all
+-- the drawing, get the same chance as the first.
+local lazyLeft = 0
+
+-- build, called only while this pass has building time left, and charged for what it takes.
+local function Lazy(build)
+	return function(thing)
+		if lazyLeft <= 0 then return end
+		local started = SysTime()
+		build(thing)
+		lazyLeft = lazyLeft - (SysTime() - started)
+	end
 end
+
+-- Both skins' ribbons for the strands collected, plain then dense.
+local function BuildRibbons(list, dense, what)
+	return BuildMesh(#list, MAT, what, function()
+		for _, e in ipairs(list) do Ribbon(e) end
+	end) or false, BuildMesh(#dense, DENSE, what, function()
+		for _, e in ipairs(dense) do Ribbon(e, DENSE_TINT) end
+	end) or false
+end
+
+local ChunkRibbons = Lazy(function(chunk)
+	local list, dense = {}, {}
+	Collect(chunk.edges, 1, list, 0, false)
+	Collect(chunk.edges, 1, dense, 0, true)
+	if chunk.ribbons then chunk.ribbons:Destroy() end
+	if chunk.denseRibbons then chunk.denseRibbons:Destroy() end
+	chunk.ribbons, chunk.denseRibbons = BuildRibbons(list, dense, "a chunk's ribbons")
+	chunk.ribbonsStale = false
+end)
 
 local function CellList(cell)
 	if cell.dirty then
@@ -602,29 +687,102 @@ local function CellList(cell)
 	return cell.list
 end
 
-local function LazyFar(cell)
-	if SysTime() >= lazyStop then return end
-	local list, dense = {}, {}
-	local quads, denseQuads = 0, 0
+-- Every chunk's ribbons in a cell as one mesh, purely to save draw calls: it looks the same as the chunks' own.
+-- A cell with more strands than one build can take without a hitch isn't merged, and its chunks go on drawing theirs.
+local CellRibbons = Lazy(function(cell)
+	cell.ribbonsAt, cell.ribbonsStale = RealTime(), false
+	local list, dense, quads, denseQuads = {}, {}, 0, 0
 	for _, chunk in ipairs(CellList(cell)) do
-		quads = Collect(chunk.edges, FAR_LEVEL, ROOT_SIDES, list, quads, false)
-		denseQuads = Collect(chunk.edges, FAR_LEVEL, ROOT_SIDES, dense, denseQuads, true)
+		quads = Collect(chunk.edges, 1, list, quads, false)
+		denseQuads = Collect(chunk.edges, 1, dense, denseQuads, true)
 	end
-	if cell.far then cell.far:Destroy() end
-	if cell.farDense then cell.farDense:Destroy() end
-	cell.far = BuildMesh(quads, MAT, "a far mat cell", function()
-		for _, e in ipairs(list) do Veiny(e, nil, 1) end
+	if cell.ribbons then cell.ribbons:Destroy() end
+	if cell.denseRibbons then cell.denseRibbons:Destroy() end
+	cell.unmerged = #list >= MAX_CHUNK_EDGES or #dense >= MAX_CHUNK_EDGES or nil
+	if cell.unmerged then
+		cell.ribbons, cell.denseRibbons = false, false
+		return
+	end
+	cell.ribbons, cell.denseRibbons = BuildRibbons(list, dense, "a cell's ribbons")
+end)
+
+-- A cell's stain, see STAIN_GRID. Each square lies on the average spot and surface of the strands in it, and is
+-- tinted like them. Settled mat already draws its own webs, so its strands are left out.
+local CellStain = Lazy(function(cell)
+	cell.stainAt, cell.stainStale = RealTime(), false
+	local bins, order = {}, {}
+	for _, chunk in ipairs(CellList(cell)) do
+		for e in pairs(chunk.edges) do
+			local a, b = e.a, e.b
+			if not (a.felt or b.felt) then
+				local x, y, z = (a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5
+				local key = math.floor(x / STAIN_GRID) % 1024 * 1048576 + math.floor(y / STAIN_GRID) % 1024 * 1024 + math.floor(z / STAIN_GRID) % 1024
+				local bin = bins[key]
+				if not bin then
+					bin = { key = key, node = a, n = 0, level = 0, x = 0, y = 0, z = 0, nx = 0, ny = 0, nz = 0 }
+					bins[key] = bin
+					order[#order + 1] = bin
+				end
+				local na, nb = a.normal, b.normal
+				bin.n, bin.level = bin.n + 1, bin.level + e.level
+				bin.x, bin.y, bin.z = bin.x + x, bin.y + y, bin.z + z
+				bin.nx, bin.ny, bin.nz = bin.nx + na.x + nb.x, bin.ny + na.y + nb.y, bin.nz + na.z + nb.z
+			end
+		end
+	end
+	for i = #order, MAX_CHUNK_QUADS + 1, -1 do order[i] = nil end
+
+	-- Where the strands actually are, for the occlusion test. A cell's own middle can be underground or in the air.
+	if #order > 0 then
+		local mx, my, mz = 0, 0, 0
+		for _, bin in ipairs(order) do mx, my, mz = mx + bin.x / bin.n, my + bin.y / bin.n, mz + bin.z / bin.n end
+		mx, my, mz = mx / #order, my / #order, mz / #order
+		local reach = 0
+		for _, bin in ipairs(order) do
+			local dx, dy, dz = bin.x / bin.n - mx, bin.y / bin.n - my, bin.z / bin.n - mz
+			reach = math.max(reach, dx * dx + dy * dy + dz * dz)
+		end
+		cell.mid, cell.reach = Vector(mx, my, mz + STAIN_GRID), math.sqrt(reach) + STAIN_GRID
+	end
+
+	if cell.stain then cell.stain:Destroy() end
+	local half = STAIN_GRID * 0.5
+	cell.stain = BuildMesh(#order, STAIN, "a cell's stain", function()
+		for _, bin in ipairs(order) do
+			local normal = Vector(bin.nx, bin.ny, bin.nz)
+			if normal:LengthSqr() < 1e-6 then normal:SetUnpacked(0, 0, 1) end
+			normal:Normalize()
+			local cx = bin.x / bin.n + normal.x * STAIN_LIFT
+			local cy = bin.y / bin.n + normal.y * STAIN_LIFT
+			local cz = bin.z / bin.n + normal.z * STAIN_LIFT
+
+			-- Turned and textured a little differently per square, so the stain doesn't tile.
+			local ang = normal:Angle()
+			local spin = Hash(bin.key) * math.pi * 2
+			local c, s = math.cos(spin), math.sin(spin)
+			local r0, u0 = ang:Right(), ang:Up()
+			local rx, ry, rz = (r0.x * c + u0.x * s) * half, (r0.y * c + u0.y * s) * half, (r0.z * c + u0.z * s) * half
+			local ux2, uy2, uz2 = (u0.x * c - r0.x * s) * half, (u0.y * c - r0.y * s) * half, (u0.z * c - r0.z * s) * half
+			local variant = bin.key % WEB_VARIANTS
+			local u1, v1 = (variant % 2) * 0.5 + WEB_INSET, math.floor(variant / 2) * 0.5 + WEB_INSET
+			local u2, v2 = u1 + 0.5 - WEB_INSET * 2, v1 + 0.5 - WEB_INSET * 2
+
+			local k = bin.level / bin.n / LEVELS
+			local light = Light(bin.node) * STAIN_SHADE
+			local r = math.min(255, Lerp(k, ROOT[1], VEIN[1]) * light)
+			local g = math.min(255, Lerp(k, ROOT[2], VEIN[2]) * light)
+			local bl = math.min(255, Lerp(k, ROOT[3], VEIN[3]) * light)
+			RibbonVert(cx - rx - ux2, cy - ry - uy2, cz - rz - uz2, normal, u1, v1, r, g, bl)
+			RibbonVert(cx + rx - ux2, cy + ry - uy2, cz + rz - uz2, normal, u2, v1, r, g, bl)
+			RibbonVert(cx + rx + ux2, cy + ry + uy2, cz + rz + uz2, normal, u2, v2, r, g, bl)
+			RibbonVert(cx - rx + ux2, cy - ry + uy2, cz - rz + uz2, normal, u1, v2, r, g, bl)
+		end
 	end) or false
-	cell.farDense = BuildMesh(denseQuads, DENSE, "a far dense cell", function()
-		for _, e in ipairs(dense) do Veiny(e, DENSE_TINT, 1) end
-	end) or false
-	cell.farStale = false
-end
+end)
 
 -- One merged mesh of every web sheet in a cell, drawn instead of a mesh per settled chunk once the sheets are
 -- too small on screen to tell apart. Same quads as the chunk meshes, so nothing looks different.
-local function LazyWeb(cell)
-	if SysTime() >= lazyStop then return end
+local LazyWeb = Lazy(function(cell)
 	local list, quads = {}, 0
 	for _, chunk in ipairs(CellList(cell)) do
 		local sheets = chunk.webSheets
@@ -641,6 +799,15 @@ local function LazyWeb(cell)
 		for _, web in ipairs(list) do Lay(web) end
 	end) or false
 	cell.webStale = false
+end)
+
+-- Tubes are only rebuilt for chunks near enough to draw them. Further off a chunk draws ribbons, which keep
+-- themselves up to date. Settled mat has webs, which show from much further.
+local function Worth(chunk)
+	if not framed or chunk.count <= 0 then return true end
+	local dx, dy, dz = chunk.cx - ex, chunk.cy - ey, chunk.cz - ez
+	local reach = next(chunk.patches) and MAX_RANGE or levelDepth[RIBBON_LEVEL - 1] * (1 + LOD_SLACK)
+	return math.sqrt(dx * dx + dy * dy + dz * dz) - chunk.R <= reach
 end
 
 -- Only so long a frame goes on rebuilding the mat. Whatever's left waits for the next one.
@@ -790,7 +957,7 @@ end
 -- Which strands are body worth drawing, and where. What the server says about the body only changes a few times a second.
 -- This doesn't look at where the camera is facing, so a quick turn finds the body already waiting.
 local function Select(M)
-	local range = framed and math.min(MAX_RANGE, 2 * BODY_NOM * kpx) or LEGACY_RANGE
+	local range = framed and SeenUntil(2 * BODY_NOM) or LEGACY_RANGE
 	local r2, n = range * range, 0
 	for node in pairs(M.body) do
 		if node.shown > BODY_GONE then
@@ -834,7 +1001,8 @@ local function Select(M)
 	table.sort(cells, function(a, b) return (a.bodyBuilt or -1) < (b.bodyBuilt or -1) end)
 end
 
-local tally = { frame = -1, lod0 = 0, lod1 = 0, far = 0, webs = 0, webFar = 0, body = 0, cells = 0, dense = 0, lodDense = 0, farDense = 0, bodyDense = 0 }
+-- Meshes drawn this frame by kind, for the stats readout. dense counts every stone skin mesh, whatever its kind.
+local tally = { frame = -1, tubes = 0, ribbons = 0, cellRibbons = 0, stains = 0, webs = 0, webFar = 0, body = 0, dense = 0, cells = 0, hidden = 0, passes = 0, mainPasses = 0 }
 
 -- Draws one mesh if there is one, and counts it under key for the cost readout.
 local function Blit(im, key)
@@ -876,9 +1044,11 @@ local function DrawBody(main)
 	render.SetMaterial(DENSE)
 	for i = 1, cellCount do
 		local cell = cells[i]
-		if Depth(cell.cx, cell.cy, cell.cz, BODY_CELL_R) then Blit(cell.bodyDenseMesh, "bodyDense") end
+		if Depth(cell.cx, cell.cy, cell.cz, BODY_CELL_R) then Blit(cell.bodyDenseMesh, "dense") end
 	end
 end
+
+--[[ Picking a chunk's mesh ]]
 
 -- Which of a chunk's two meshes to draw. It has to go a little past the line to switch, so a slow zoom doesn't flicker.
 local function Tier(chunk, z, line)
@@ -892,52 +1062,91 @@ local function Tier(chunk, z, line)
 	return want
 end
 
--- Which tier a chunk draws at in this view, nil when it's off screen, too thin to see, or not built yet.
+-- Which mesh a chunk draws in this view, 0 for tubes and 1 for ribbons, nil when it's off screen.
 local function Place(chunk, line)
-	if not (chunk.mesh or chunk.denseMesh) then return nil end
 	local cz = Depth(chunk.cx, chunk.cy, chunk.cz, chunk.R)
-	if not framed then return cz and 0 or nil end
-	if not cz or cz - chunk.R > chunk.dia * kpx then return nil end
+	if not cz then return nil end
+	if not framed then return 0 end
 	return Tier(chunk, cz, line)
 end
 
--- Draws one skin of a cell. The plain pass places every chunk and the dense pass reuses that,
--- so the dense pass must run straight after the plain one, over the same cells.
-local function DrawCell(cell, z, dense)
-	local list = CellList(cell)
-	if framed then
-		local near = z - cell.R
-		if near > zVis[LEVELS] then return end
-		if near > zVis[FAR_LEVEL - 1] then
-			-- BuildMesh returns false for an empty cell, so this is nil, not falsy, or the call repeats every frame.
-			if cell.farStale or cell.far == nil or cell.farDense == nil then LazyFar(cell) end
-			local far
-			if dense then far = cell.farDense else far = cell.far end
-			-- Still nil when the frame ran out of time to build it, so the chunks stand in below.
-			if far ~= nil then
-				Blit(far, dense and "farDense" or "far")
-				return
-			end
+-- How a cell's strands draw in this view, "chunks" or "ribbons" merged into one mesh. Merged ribbons are one draw
+-- a cell, so they last as far as the view goes. A cell is judged by its nearest edge, so it never merges while any
+-- part of it still needs more.
+local function Mode(cell, z)
+	if not framed then return "chunks" end
+	if z - cell.R <= levelDepth[MERGE_LEVEL - 1] then return "chunks" end
+	if cell.ribbons == nil or cell.ribbonsStale and RealTime() - cell.ribbonsAt >= RIBBON_EVERY then
+		CellRibbons(cell)
+	end
+	-- Still nil when the frame ran out of time to build it, so the chunks stand in.
+	if cell.ribbons == nil or cell.unmerged then return "chunks" end
+	return "ribbons"
+end
+
+-- Whether a merged cell is hidden behind something, tested with a camera-facing square over its strands, see
+-- OCCLUDE_BELOW. Between tests it keeps its last answer, so it's only as current as the last one.
+local function Hidden(cell)
+	if not cell.mid or Evil.Quality() >= OCCLUDE_BELOW then
+		cell.probes = nil
+		return false
+	end
+	local now = RealTime()
+	if not cell.probes and now >= (cell.probeAt or 0) then cell.probes = OCCLUDE_FRAMES end
+	if cell.probes then
+		cell.pixvis = cell.pixvis or util.GetPixelVisibleHandle()
+		local seen = util.PixelVisible(cell.mid, cell.reach, cell.pixvis)
+		cell.probes = cell.probes - 1
+		if cell.probes <= 0 then
+			-- Staggered, so cells that came into view together aren't all tested on the same frame again.
+			cell.probes, cell.probeAt, cell.occluded = nil, now + OCCLUDE_EVERY * (0.75 + 0.5 * math.random()), seen <= 0
 		end
 	end
+	return cell.occluded == true
+end
 
-	local line = zVis[TIER_MIN - 1]
+-- Draws one chunk's skin. Ribbons stand in for tubes that aren't built yet, and tubes for ribbons, so a chunk
+-- shows whichever it has rather than nothing.
+local function DrawChunk(chunk, tier, dense)
+	local tubes, ribbons
+	if dense then tubes, ribbons = chunk.denseMesh, chunk.denseRibbons else tubes, ribbons = chunk.mesh, chunk.ribbons end
+	-- Judged on both skins, or a chunk with tubes in only one would build ribbons for the other every time it grew.
+	if tier == 0 and (chunk.mesh or chunk.denseMesh) then
+		Blit(tubes, dense and "dense" or "tubes")
+		return
+	end
+	if chunk.ribbons == nil or chunk.denseRibbons == nil or chunk.ribbonsStale then
+		ChunkRibbons(chunk)
+		if dense then ribbons = chunk.denseRibbons else ribbons = chunk.ribbons end
+	end
+	if ribbons == nil then
+		Blit(tubes, dense and "dense" or "tubes")
+	else
+		Blit(ribbons, dense and "dense" or "ribbons")
+	end
+end
+
+-- Draws one skin of a cell. The plain pass picks the cell's mode and places every chunk, and the dense pass
+-- reuses both, so the dense pass must run straight after the plain one, over the same cells.
+local function DrawCell(cell, z, dense)
+	if not dense then
+		cell.mode = Mode(cell, z)
+		cell.hidden = cell.mode == "ribbons" and Hidden(cell)
+		if cell.hidden then tally.hidden = tally.hidden + 1 end
+	end
+	if cell.hidden then return end
+	local mode = cell.mode
+	if mode == "ribbons" then
+		if dense then Blit(cell.denseRibbons, "dense") else Blit(cell.ribbons, "cellRibbons") end
+		return
+	end
+
+	local list = CellList(cell)
+	local line = levelDepth[RIBBON_LEVEL - 1]
 	for i = 1, #list do
 		local chunk = list[i]
 		if not dense then chunk.placed = Place(chunk, line) end
-		local tier = chunk.placed
-		local full
-		if dense then full = chunk.denseMesh else full = chunk.mesh end
-		if full and tier == 1 then
-			if chunk.lod1 == nil or chunk.denseLod1 == nil or chunk.lodStale then LazyTier(chunk) end
-			local thin
-			if dense then thin = chunk.denseLod1 else thin = chunk.lod1 end
-			-- Same as the far mesh: nil until there's time to build it, so the full mesh stands in.
-			if thin == nil then thin = full end
-			Blit(thin, dense and "lodDense" or "lod1")
-		elseif full and tier == 0 then
-			Blit(full, dense and "dense" or "lod0")
-		end
+		if chunk.placed then DrawChunk(chunk, chunk.placed, dense) end
 	end
 end
 
@@ -976,10 +1185,24 @@ local function Clean()
 	render.SetColorModulation(1, 1, 1)
 end
 
+-- Water draws the scene again into its own targets, once reflected and once seen through the surface,
+-- and strands are lost in its ripples, so neither is worth drawing the fungus twice for.
+-- Glass mirrors reflect into the same target, but across an upright plane, so only a reflection straight
+-- above or below the eye counts as water.
+local function WaterView()
+	local rt = render.GetRenderTarget()
+	if not rt then return false end
+	local target = string.lower(rt:GetName())
+	if target == "_rt_waterrefraction" then return true end
+	if target ~= "_rt_waterreflection" then return false end
+	local s, o = Evil.GetScreen(), render.GetViewSetup().origin
+	return math.abs(o.x - s.x) < 1 and math.abs(o.y - s.y) < 1
+end
+
 function EvilFungus.DrawPass(name, draw)
 	local drawn
 	local function Run(depth, sky, sky3d)
-		if depth or sky3d then return end
+		if depth or sky3d or WaterView() then return end
 		local main = Evil.MainView(depth, sky, sky3d)
 		drawn = FrameNumber()
 		Clean()
@@ -1005,8 +1228,68 @@ function EvilFungus.DrawPass(name, draw)
 	end)
 end
 
-local rebuilt = -1
+-- The cells in view this pass and their depths. The debug overlay redraws them after the mat.
 local vis, visZ, visCount = {}, {}, 0
+
+--[[ LOD debug overlay ]]
+
+local cv_lod = CreateClientConVar("evil_fungus_lod_debug", "0", false, false, "Debug: boxes every chunk in view by what it drew. Legend on screen")
+
+local LOOKS = {
+	tubes = Color(0, 255, 0),
+	ribbons = Color(255, 230, 0),
+	cellRibbons = Color(255, 140, 0),
+	hidden = Color(0, 160, 255),
+	noMesh = Color(128, 128, 128),
+}
+local boxAt, boxMin, boxMax, boxAngle = Vector(), Vector(), Vector(), Angle(0, 0, 0)
+
+-- What a chunk drew in the last pass, the same way DrawChunk picks. nil for off screen, or settled patches
+-- with nothing but webs.
+local function Look(cell, chunk)
+	if cell.hidden then return "hidden" end
+	if cell.mode == "ribbons" then return "cellRibbons" end
+	local tier = chunk.placed
+	if not tier then return nil end
+	local tubes, ribbons = chunk.mesh or chunk.denseMesh, chunk.ribbons or chunk.denseRibbons
+	if tier == 0 and tubes then return "tubes" end
+	if ribbons then return "ribbons" end
+	if tubes then return "tubes" end
+	if chunk.webMesh then return nil end
+	return "noMesh"
+end
+
+local function DrawLodDebug()
+	for i = 1, visCount do
+		local cell = vis[i]
+		for _, chunk in ipairs(CellList(cell)) do
+			local look = Look(cell, chunk)
+			if look then
+				local h = chunk.size * 0.5
+				boxAt:SetUnpacked(chunk.cx, chunk.cy, chunk.cz)
+				boxMin:SetUnpacked(-h, -h, -h)
+				boxMax:SetUnpacked(h, h, h)
+				render.DrawWireframeBox(boxAt, boxAngle, boxMin, boxMax, LOOKS[look], true)
+			end
+		end
+	end
+end
+
+hook.Add("HUDPaint", "EvilFungusLodDebug", function()
+	if not cv_lod:GetBool() then return end
+	-- Ribbons are judged by a chunk's middle, merging and gone by a cell's nearest edge, all as depth along the view.
+	local lines = {
+		("lod             quality %.2f, ribbons past %d, merged and stained past %d units deep"):format(
+			Evil.Quality(), levelDepth[RIBBON_LEVEL - 1] or 0, levelDepth[MERGE_LEVEL - 1] or 0),
+		"boxes           green tubes, yellow ribbons, orange cell's merged ribbons with its stain,",
+		"                blue hidden behind something (only under the quality floor), grey no mesh (not built yet, or nothing showable)",
+	}
+	for i, line in ipairs(lines) do
+		draw.SimpleText(line, "BudgetLabel", 24, 400 + i * 14, color_white)
+	end
+end)
+
+local rebuilt = -1
 
 EvilFungus.DrawPass("EvilFungusRender", function(main)
 	local M = EvilFungus.Client
@@ -1014,7 +1297,7 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 	local t = SysTime()
 	local frame = FrameNumber()
 	if main then Use() else Legacy() end
-	lazyStop = SysTime() + LAZY_MS / 1000
+	lazyLeft = LAZY_MS / 1000
 	if main and rebuilt ~= frame then
 		rebuilt = frame
 		Show()
@@ -1022,8 +1305,11 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 		t = EvilFungus.Measure("fungus rebuild", t)
 	end
 	if tally.frame ~= frame then
-		tally.frame, tally.lod0, tally.lod1, tally.far, tally.webs, tally.webFar, tally.body, tally.cells, tally.dense, tally.lodDense, tally.farDense, tally.bodyDense = frame, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+		for key in pairs(tally) do tally[key] = 0 end
+		tally.frame = frame
 	end
+	tally.passes = tally.passes + 1
+	if main then tally.mainPasses = tally.mainPasses + 1 end
 	render.SetMaterial(MAT)
 	visCount = 0
 	for _, cell in pairs(M.cells) do
@@ -1041,6 +1327,19 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 	render.SetMaterial(DENSE)
 	for i = 1, visCount do
 		DrawCell(vis[i], visZ[i], true)
+	end
+
+	-- Stains from the merge line out, under the ribbons, as far as the view goes: a stain is one cheap draw a cell. Only in the player's own view, mirrors and cameras draw every cell as chunks.
+	if framed then
+		render.SetMaterial(STAIN)
+		local from = levelDepth[MERGE_LEVEL - 1]
+		for i = 1, visCount do
+			local cell = vis[i]
+			if visZ[i] - cell.R > from and not cell.hidden then
+				if cell.stain == nil or cell.stainStale and RealTime() - cell.stainAt >= RIBBON_EVERY then CellStain(cell) end
+				Blit(cell.stain, "stains")
+			end
+		end
 	end
 
 	render.SetMaterial(WEB)
@@ -1067,6 +1366,7 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 	t = EvilFungus.Measure("fungus mat", t)
 	DrawBody(main)
 	EvilFungus.Measure("fungus body", t)
+	if main and cv_lod:GetBool() then DrawLodDebug() end
 end)
 
 hook.Add("HUDPaint", "EvilFungusStats", function()
@@ -1084,8 +1384,9 @@ hook.Add("HUDPaint", "EvilFungusStats", function()
 	local lines = {
 		("mat             %d chunks, %d strands, %d settled"):format(chunks, strands, patches),
 		("body            %d strands"):format(M.bodyDrawn or 0),
-		("meshes drawn    %d full, %d thin, %d far, %d web, %d web far, %d body, %d dense (any tier)"):format(tally.lod0, tally.lod1, tally.far, tally.webs, tally.webFar, tally.body, tally.dense + tally.lodDense + tally.farDense + tally.bodyDense),
-		("cells in view   %d of %d%s"):format(tally.cells, cellCountAll, framed and "" or "  (no view culling)"),
+		("meshes drawn    %d tubes, %d ribbons, %d cell ribbons, %d stains, %d web, %d web far, %d body, %d dense (any kind)"):format(tally.tubes, tally.ribbons, tally.cellRibbons, tally.stains, tally.webs, tally.webFar, tally.body, tally.dense),
+		("cells in view   %d of %d, %d hidden behind something%s"):format(tally.cells, cellCountAll, tally.hidden, framed and "" or "  (no view culling)"),
+		("draw passes     %d this frame, %d of them the player's own view"):format(tally.passes, tally.mainPasses),
 		("synced          %d of %d nodes"):format(M.count or 0, GetGlobal2Int(EvilFungus.NODES_VAR, 0)),
 	}
 	for i, line in ipairs(lines) do

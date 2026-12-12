@@ -77,11 +77,11 @@ function Net.Drop(node)
 	end
 end
 
--- Dense only ever turns on, so a live client only needs to hear which strands changed; a late joiner
--- gets the flag in the node record itself.
+-- A strand turned dense, or healed back. A live client hears the flag as it is when the batch goes out;
+-- a late joiner gets it in the node record itself.
 function Net.Dense(node)
 	if not node.nid then return end
-	Net.dense[#Net.dense + 1] = node.nid
+	Net.dense[#Net.dense + 1] = node
 end
 
 net.Receive("EvilFungusReady", function(_, ply)
@@ -154,13 +154,19 @@ local function SendDrops(ready)
 end
 
 local function SendDense(ready)
-	local dense = Net.dense
+	local dense = {}
+	for _, node in ipairs(Net.dense) do
+		if Net.nodes[node.nid] == node then dense[#dense + 1] = node end
+	end
 	Net.dense = {}
 	for first = 1, #dense, DROP_CHUNK do
 		local last = math.min(#dense, first + DROP_CHUNK - 1)
 		net.Start("EvilFungusDense")
 		net.WriteUInt(last - first + 1, 12)
-		for i = first, last do net.WriteUInt(dense[i], 24) end
+		for i = first, last do
+			net.WriteUInt(dense[i].nid, 24)
+			net.WriteBool(dense[i].dense and true or false)
+		end
 		net.Send(ready)
 	end
 end
