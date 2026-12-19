@@ -345,7 +345,7 @@ function Sleep.Raise(s)
 end
 
 function Sleep.Free(s)
-	if s.stage >= KEPT then return end
+	if s.stage >= FREED then return end
 	SetStage(s, FREED)
 	if IsValid(s.fungus) then s.fungus:Unclaim(s.rag) end
 end
@@ -353,6 +353,7 @@ end
 local function Wake(s)
 	local rag, owner = s.rag, s.owner
 	Sleep.sleepers[rag] = nil
+	if IsValid(s.fungus) then s.fungus:Unclaim(rag) end
 	rag.EvilFungusSleeper = nil
 	rag.DoNotDuplicate = nil
 	rag:SetNW2Int(EvilFungus.STAGE_VAR, 0)
@@ -366,6 +367,14 @@ local function Wake(s)
 	local rescued = not s.mauled and IsValid(owner) and (not owner:IsPlayer() or owner.EvilFungusHeld == s)
 	if not rescued then
 		Gone(s)
+		-- A kept body was frozen while held; let it fall again now that nothing is holding it.
+		for i = 0, rag:GetPhysicsObjectCount() - 1 do
+			local phys = rag:GetPhysicsObjectNum(i)
+			if IsValid(phys) and not phys:IsMotionEnabled() then
+				phys:EnableMotion(true)
+				phys:Wake()
+			end
+		end
 		if EvilFungus.Food(rag) then EvilFungus.Foods[rag] = true end
 		return
 	end
@@ -558,6 +567,7 @@ local function Check(s, now)
 
 	if colony ~= s.fungus then
 		if IsValid(s.fungus) then s.fungus:Unclaim(s.rag) end
+		-- Claim hands the sleeper to the colony whose mat holds its nest, which may be one a split made.
 		colony:Claim(s.rag)
 	end
 	if s.nest ~= node then
@@ -611,6 +621,15 @@ function Sleep.Wrap(rag, fungus)
 	Check(s, s.since)
 end
 
+-- The mat that holds a strand, read off the strand's own back-reference: a carve moves strands into
+-- another colony's mat without telling the sleepers feeding through them, so a sleeper's record of its fungus
+-- can name a mat its nest is no longer in.
+local function Owner(node)
+	local mat = node.mat
+	local colony = mat and mat.colony
+	if IsValid(colony) and not colony.Absorbed and colony.Mat == mat then return mat, colony end
+end
+
 local function Wither(s)
 	s.progress = math.min(1, s.progress + CONSUME_UPDATE * EvilFungus.TimeScale() / math.max(1, s.span or EvilFungus.Setting("consume_time")))
 	local k = s.progress
@@ -626,13 +645,23 @@ local function Wither(s)
 	Tint(s.rag, Color(Lerp(k, 255, PALE[1]), Lerp(k, 255, PALE[2]), Lerp(k, 255, PALE[3])))
 	s.rag:SetNW2Float(EvilFungus.CONSUMED_VAR, k)
 
+	-- A nest that has since settled feeds the patch it's asleep under, and a split may have given that patch to a
+	-- colony of its own: feed the mat that holds the strand, not the one the sleeper last remembers.
 	local due = s.food * k
-	-- A nest that has since settled feeds the patch it's asleep under.
-	local fungus, holder = s.fungus, EvilFungus.Mat.Holder(s.nest)
-	if due > s.fed and IsValid(fungus) and holder then
-		fungus.Mat:SetMass(holder, holder.m + due - s.fed)
+	if due > s.fed then
+		local holder = EvilFungus.Mat.Holder(s.nest)
+		local mat, colony
+		if holder then mat, colony = Owner(holder) end
+		if mat then
+			mat:SetMass(holder, holder.m + due - s.fed)
+			s.fed = due
+			if s.fungus ~= colony then
+				if IsValid(s.fungus) then s.fungus:Unclaim(s.rag) end
+				colony:Claim(s.rag)
+				s.fungus = colony
+			end
+		end
 	end
-	s.fed = due
 	return k
 end
 

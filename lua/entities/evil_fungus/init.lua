@@ -7,6 +7,7 @@ include("sv_feel.lua")
 include("sv_nav.lua")
 include("sv_debug.lua")
 include("sv_settle.lua")
+include("sv_split.lua")
 
 local Mat = EvilFungus.Mat
 local EMPTY = Mat.EMPTY
@@ -26,8 +27,8 @@ local PLANT_RESERVE = 0.1
 local DENSE_GROW_COST = 0.2
 local DENSE_COST_MAX = CAP - 0.5
 local MIN_BODY = 8
--- Leftover cleanup is a mat-wide sweep, and it will happily eat strands a colony that small still needs to
--- reach and regrow with. Once the body is down to a handful it stops, same as at nothing, until there's body again.
+-- Once the body is down to a handful the goal stops being moved around it: a colony that small has nothing to
+-- spare for stepping to a neighbour, and the wait on the strand is cleared so it starts fresh once body returns.
 local LEFTOVER_BODY = 10
 local REACH_RATE = 2.5
 local SPREAD_RATE = 3
@@ -105,6 +106,13 @@ local DETOUR_HOLD = 6
 local DETOUR_OFF = 64
 local DETOUR_MOVED = 256
 local LOBE_BODY = 12
+-- Seconds of patience a split piece's colony gets per strand it has without growing a new one.
+local LAME_SECONDS = 0.6
+-- Floor on that patience while the colony is feeding on a ragdoll: its body is coming in from elsewhere, not
+-- from new growth, so it is not lame yet.
+local LAME_FED = 20
+-- How long a split piece cannot fuse with another mat, so the two halves have time to grow apart.
+local SPLIT_SOLO = 15
 local BIAS_RATE = 600
 local BIAS_MAX = 3000
 local WANT = { hunt = 4, tend = 3, carrion = 2, roam = 1, on = 3, felt = 2, nest = 2, food = 1 }
@@ -163,26 +171,43 @@ function ENT:Initialize()
 	self:DrawShadow(false)
 
 	local now = CurTime()
+	-- Its own colour, spread round the wheel by the golden angle so neighbouring colonies never look alike:
+	-- the debug text and the lame report both wear it.
+	self.Colour = HSVToColor((self:EntIndex() * 137.508) % 360, 0.85, 1)
 	self.Mind = self.Mind or EvilFungus.NewMind()
-	local mat = EvilFungus.NewMat()
+	local transplant = self.Transplant
+	self.Transplant = nil
+	local mat = transplant or EvilFungus.NewMat()
 	-- A patch grown from a dense spore stays dense: every strand it puts out is dense from the moment it's added.
 	if self.DenseAll then mat.dense = true end
 	self.Mat = mat
+	mat.colony = self
 
-	local up = self.SpawnUp or vector_up
-	local seed = mat:Add(self.SpawnAt or self:GetPos(), up)
-	local ring = { seed }
-	local ang = up:Angle()
-	local right, side = ang:Right(), ang:Up()
-	for i = 1, SEED_RING do
-		local a = i / SEED_RING * math.pi * 2
-		local node = mat:Grow(seed, right * math.cos(a) + side * math.sin(a), now)
-		if node then ring[#ring + 1] = node end
+	local ring = {}
+	if transplant then
+		-- A piece handed over from another colony already has its strands, body and links: it settles where
+		-- the piece is, and its first decide picks the goal.
+		self.Up, self.Center = vector_up, self:GetPos()
+		-- The strand the piece was handed over with: the heart that makes it a colony of its own.
+		self.Seed = self.TransplantSeed
+		self.TransplantSeed = nil
+		self:Settle()
+	else
+		local up = self.SpawnUp or vector_up
+		local seed = mat:Add(self.SpawnAt or self:GetPos(), up)
+		self.Seed = seed
+		local ang = up:Angle()
+		local right, side = ang:Right(), ang:Up()
+		for i = 1, SEED_RING do
+			local a = i / SEED_RING * math.pi * 2
+			local node = mat:Grow(seed, right * math.cos(a) + side * math.sin(a), now)
+			if node then ring[#ring + 1] = node end
+		end
+		local share = (self.StartMass or EvilFungus.Setting("start_mass")) / (1 + #ring)
+		mat:SetMass(seed, share)
+		for _, node in ipairs(ring) do mat:SetMass(node, share) end
+		self.Center, self.Up, self.Body = seed.pos, up, share * (1 + #ring)
 	end
-	local share = (self.StartMass or EvilFungus.Setting("start_mass")) / #ring
-	for _, node in ipairs(ring) do mat:SetMass(node, share) end
-
-	self.Center, self.Up, self.Body = seed.pos, up, share * #ring
 	self.ReachDebt, self.SpreadDebt, self.WeaveDebt = 0, 0, 0
 	self.Parts, self.Bias, self.ReachTurn = {}, {}, 0
 	self.NextDecide = 0
@@ -198,13 +223,64 @@ function ENT:Initialize()
 	end
 end
 
+-- Whether the colony is feeding off a ragdoll: digesting one it has asleep (consuming or kept), or one its
+-- veins are withering. Both put body into the mat without growing a strand.
+local function Feeding(colony)
+	local sleepers, wired = EvilFungus.Sleep.sleepers, EvilFungus.Sleep.wired
+	for rag in pairs(colony.Claimed) do
+		if IsValid(rag) then
+			local s = sleepers[rag]
+			if s then
+				if (s.stage == EvilFungus.CONSUMING or s.stage == EvilFungus.KEPT) and not s.done then return true end
+			else
+				local w = wired[rag]
+				if w and w.nest and w.progress < 1 then return true end
+			end
+		end
+	end
+	return false
+end
+
+-- Seconds left before a split piece's colony is removed for not growing: LAME_SECONDS for every strand it has,
+-- and never less than LAME_FED while it is feeding off a ragdoll. Nil for a colony no split made, which is never
+-- judged by this.
+function ENT:LameLeft(now)
+	if not self.LameAt then return nil end
+	local left = LAME_SECONDS * self.Mat.count
+	if left < LAME_FED and Feeding(self) then left = LAME_FED end
+	return self.LameAt + left - now
+end
+
+-- A colony's own checks: an empty mat goes, and a colony a split handed off goes once its patience runs out --
+-- a clock that starts over each time it grows a single new strand.
+local function Culled(colony, now)
+	if colony.Mat.count <= 0 then
+		colony:Remove()
+		return
+	end
+	local left = colony:LameLeft(now)
+	if left and left <= 0 then
+		colony:Remove()
+	end
+end
+
+-- One colony a tick is checked, picked at random, rather than every colony paying for its own check each
+-- frame: with many mats on the map the round is spread over ticks. A colony is drawn every colony-count
+-- ticks on average, a fraction of a second next to the seconds it is judged against.
+hook.Add("Tick", "EvilFungusCull", function()
+	local pick, n = nil, 0
+	for colony in pairs(EvilFungus.Colonies) do
+		if IsValid(colony) and not colony.Absorbed then
+			n = n + 1
+			if math.random(n) == 1 then pick = colony end
+		end
+	end
+	if pick then Culled(pick, CurTime()) end
+end)
+
 function ENT:Think()
 	local now = CurTime()
 	if self.Absorbed then return end
-	if self.Mat.count <= 0 then
-		self:Remove()
-		return
-	end
 	if not (ai_disabled and ai_disabled:GetBool()) then
 		local t = SysTime()
 		local scale = EvilFungus.TimeScale()
@@ -230,6 +306,8 @@ function ENT:Think()
 		self.Mat:Heal(now)
 		t = self:Cost("settle", t)
 		self:Feel(now)
+		self:SplitScan(now)
+		self:SplitStep(now)
 		self:Cost("feel", t)
 	else
 		self:Slump(FrameTime() * EvilFungus.TimeScale())
@@ -323,25 +401,23 @@ end
 -- trip over. Leftover, at the bottom, is the entry point.
 
 -- Whether body on the mat can crawl out to a strand at all: a shortest-path search runs out from it over the same
--- cost the flow field uses and stops at the first piece actually carrying body. The first answer is whether the
--- strand's own lobe can reach it; flow is split per target, so another lobe's body will not come this way however
--- close it looks on the graph, and the second answer says whether anything at all can.
+-- cost the flow field uses and stops at the first piece actually carrying body. Only the strand's own lobe counts;
+-- flow is split per target, so another lobe's body will not come this way however close it looks on the graph.
 function ENT:Reachable(node, now, lobe)
 	now = now or CurTime()
 	local mat, lobeOf = self.Mat, self.LobeOf
-	local mine, anywhere = false, false
+	local mine = false
 	mat:Distances({ [node] = 0 },
 		function(e) return EdgeCost(mat, e, now) end, nil,
 		function(n)
 			if n == node or not mat.full[n] or n.dead then return false end
-			anywhere = true
 			if not lobe or (lobeOf and lobeOf[n] == lobe) then
 				mine = true
 				return true
 			end
 			return false
 		end)
-	return mine, anywhere
+	return mine
 end
 
 -- A settled patch (or a run of them) stands in for a clump of strands that no longer exist. Growing off one is a
@@ -420,19 +496,20 @@ function ENT:FeedNear(pos, now, sided)
 end
 
 -- A strand the goal has been sitting on for its grace that can't put out another strand -- a lone point, or
--- too thin to grow from -- sends the goal to the nearest strand that can grow instead, and is only dropped when
--- there is no such strand anywhere. Only run while hunting: on the hunt the goal is pinned to whatever is nearest
--- the prey and can end up parked on a scrap, where roaming just picks its own way on and the mat needs every
--- strand it has standing. The wait is stamped on the strand, but carries over to the next one when the goal only
--- steps to a neighbour: the colony picks among the strands in one tangled clump from tick to tick, and a fresh
--- wait on every hop is what let a bare scrap sit there for good. Returns the strand the goal should hold.
+-- too thin to grow from -- sends the goal to the nearest strand that can grow instead, or splits settled mat into
+-- strands it can grow from. It only moves the goal or wakes settled mat, never removes a strand. Only run
+-- while hunting: on the hunt the goal is pinned to whatever is nearest the prey and can end up parked on a scrap,
+-- where roaming just picks its own way on and the mat needs every strand it has standing. The wait is stamped on
+-- the strand, but carries over to the next one when the goal only steps to a neighbour: the colony picks among the
+-- strands in one tangled clump from tick to tick, and a fresh wait on every hop is what let a bare scrap sit there
+-- for good. Returns the strand the goal should hold.
 function ENT:Leftover(node, now)
 	if not node then
 		self.GoalAt, self.GoalSince = nil, nil
 		return nil
 	end
-	-- Nothing left to lose and nothing to regrow with: once the body is down to a handful the cleanup only eats the
-	-- mat itself, so it stops until there's body again. The stamp is cleared so the wait starts fresh when it does.
+	-- A colony down to a handful of body has nothing to spare for stepping to a neighbour, so the goal holds where it
+	-- is until body comes back. The stamp is cleared so the wait starts fresh when it does.
 	if self.Body <= LEFTOVER_BODY then
 		node.sat = nil
 		return node
@@ -458,7 +535,7 @@ function ENT:Leftover(node, now)
 		-- the moment the body arrives. Another lobe's body does not count: flow is split per target, so mass sitting
 		-- in a different lobe's basin is never coming this way however close it looks on the graph.
 		local lobe = self.LobeOf and self.LobeOf[node]
-		local mine, anywhere = self:Reachable(node, now, lobe)
+		local mine = self:Reachable(node, now, lobe)
 		if mine then return node end
 		if now - (node.fed or -math.huge) < FED_HOLD then return node end
 		-- Only a strand of its own lobe is a fair jump: another lobe's strand is fed by that target's share of
@@ -469,14 +546,9 @@ function ENT:Leftover(node, now)
 			self.GoalStale = true
 			return grow
 		end
-		-- Nothing of its own can grow or reach it. A strand another lobe can reach stays as it is: it may be the
-		-- bridge that lobe's route runs over, and pulling it out would cut that route. Only a strand nothing on
-		-- the mat can reach at all goes.
-		if anywhere then return node end
-		self.Mat:Remove(node)
-		self.GoalAt, self.GoalSince = nil, nil
-		self.GoalStale = true
-		return nil
+		-- Nothing of its own can grow or reach it. A strand another lobe can reach may be the bridge that lobe's
+		-- route runs over, so the goal holds here either way.
+		return node
 	end
 	node.sat = nil
 	self.GoalAt, self.GoalSince = nil, nil
@@ -665,8 +737,8 @@ function ENT:Decide(now)
 		goal = self:Around(nearest(), now)
 		-- A strand on the body can still be too thin to plant from, and the hunt pins the goal to whatever is
 		-- nearest the prey, so Leftover has the last word: it steps off a starved tip onto the nearest strand
-		-- that can actually grow. It answers none only when it culls the strand or splits a settled patch into
-		-- real ones, and then the pick is made again.
+		-- that can actually grow. It answers none only when it splits a settled patch into real strands, and
+		-- then the pick is made again.
 		goal = self:Leftover(goal, now) or self:Around(nearest(), now)
 		-- After Leftover, so it names the strand the goal ends up on and not the one it was moved off.
 		self.PreyNode = goal
@@ -1010,11 +1082,17 @@ end
 
 -- There is only one fungus. Two mats that touch recognise each other and carry on as one.
 function ENT:Meet(node, now)
+	-- Putting a strand out, or taking another mat in, is growth: a split piece's clock starts over.
+	if self.LameAt then self.LameAt = now end
+	if now < (self.Solo or 0) then return false end
 	local range = node.felt and Mat.FELT or Mat.FUSE
 	local reach = Vector(range, range, range)
 	local pos = node.pos
 	for other in pairs(EvilFungus.Colonies) do
-		local mat = other ~= self and IsValid(other) and not other.Absorbed and other.Mat
+		-- A split piece is left alone until its solo is up, from either side, so the two halves have time to grow
+		-- apart before either can fold the other back in.
+		local mat = other ~= self and IsValid(other) and not other.Absorbed
+			and not (other.Solo and now < other.Solo) and other.Mat
 		if mat and mat.mins and pos:WithinAABox(mat.mins - reach, mat.maxs + reach) then
 			local theirs = mat:Nearest(pos, range, function(n) return Mat.Facing(node, n) and Mat.Reaches(node, n) end)
 			if theirs then return self:Fuse(other, node, theirs, now) end
@@ -1033,6 +1111,9 @@ function ENT:Fuse(other, mine, theirs, now)
 	EvilFungus.Converge(keep.Mind, lose.Mind)
 	keep.Mat:Link(mine, theirs, now)
 	keep:Adopt(lose)
+	-- Touching a colony that keeps a clock hands the clock to the merged colony, so a split piece can't lose its
+	-- check by folding into a colony that never had one.
+	if keep.LameAt or lose.LameAt then keep.LameAt = now end
 	keep:Ripple(mine, now)
 	keep.NextDecide = 0
 	keep.GoalStale = true
@@ -1183,9 +1264,14 @@ local function Colonies()
 	return n
 end
 
+-- Whether the map can hold one more fungus, whatever state its mat is in.
+function EvilFungus.ColonyRoom()
+	return Colonies() < MAX_COLONIES
+end
+
 -- Whether the map has room for another patch at all.
 function EvilFungus.Room()
-	return Colonies() < MAX_COLONIES and EvilFungus.Strands() < EvilFungus.Setting("max_nodes") * 0.9
+	return EvilFungus.ColonyRoom() and EvilFungus.Strands() < EvilFungus.Setting("max_nodes") * 0.9
 end
 
 function EvilFungus.Taken(pos, clear)
@@ -1213,6 +1299,23 @@ function EvilFungus.Plant(pos, normal, opts)
 	spore:Activate()
 	Own(spore, creator)
 	return spore
+end
+
+-- A new colony that starts as a mat lifted out of another (see Mat:Carve) rather than from a seed. It is its
+-- own fungus from the moment it spawns: its own body, its own goal picked on the first decide.
+function EvilFungus.Adopt(mat, from, seed)
+	local e = ents.Create("evil_fungus")
+	if not IsValid(e) then return end
+	e:SetPos(seed.pos)
+	e.Transplant = mat
+	e.TransplantSeed = seed
+	e.LameAt = CurTime()
+	e.Mind = EvilFungus.NewMind()
+	e:Spawn()
+	e:Activate()
+	e.Solo = CurTime() + SPLIT_SOLO
+	Own(e, from:GetCreator())
+	return e
 end
 
 concommand.Add("evil_fungus_clear", function(ply)
@@ -1298,10 +1401,14 @@ function ENT:OnRemove()
 	if not self.Absorbed then
 		for rag in pairs(self.Claimed or {}) do
 			local s = EvilFungus.Sleepers[rag]
-			if s and s.stage < EvilFungus.KEPT then
+			if s and s.stage < EvilFungus.FREED then
+				-- Held, consumed or kept: let it go rather than take the ragdoll down with the colony. Freed, it
+				-- wakes or falls back to food on its own.
 				EvilFungus.Sleep.Free(s)
 			elseif EvilFungus.Sleep.wired[rag] then
 				EvilFungus.Sleep.wired[rag].fungus = nil
+			elseif s then
+				self:Unclaim(rag)
 			elseif IsValid(rag) then
 				rag:Remove()
 			end

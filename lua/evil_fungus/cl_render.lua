@@ -55,6 +55,8 @@ local OCCLUDE_FRAMES = 2
 local RIBBON_LIFT = 1
 local LOD_SLACK = 0.12
 local LAZY_MS = 1
+-- A chunk that lost strands is rebuilt before it draws again, and this is how long a pass may spend on that.
+local INVALID_MS = 2
 local BUILD_MS = 1.5
 local MAX_CHUNK_EDGES = 1500
 local MAX_CHUNK_QUADS = 8000
@@ -596,6 +598,13 @@ local function Build(chunk)
 		EvilFungus.Client.DropChunk(chunk)
 		return
 	end
+	-- A chunk that lost strands keeps nothing built around them: its ribbons go with its tubes, so what draws
+	-- here is always made from the strands still there.
+	if chunk.invalid then
+		if chunk.ribbons then chunk.ribbons:Destroy() end
+		if chunk.denseRibbons then chunk.denseRibbons:Destroy() end
+		chunk.ribbons, chunk.denseRibbons, chunk.invalid = nil, nil, nil
+	end
 
 	local webs, flat, shaped = {}, 0, 0
 	for node in pairs(chunk.patches) do
@@ -645,6 +654,7 @@ end
 -- Seconds of building left this pass. Only the builds spend it, so the ones called last in a pass, after all
 -- the drawing, get the same chance as the first.
 local lazyLeft = 0
+local invalidLeft = 0
 
 -- build, called only while this pass has building time left, and charged for what it takes.
 local function Lazy(build)
@@ -701,9 +711,11 @@ local CellRibbons = Lazy(function(cell)
 	cell.unmerged = #list >= MAX_CHUNK_EDGES or #dense >= MAX_CHUNK_EDGES or nil
 	if cell.unmerged then
 		cell.ribbons, cell.denseRibbons = false, false
+		cell.ribInval = nil
 		return
 	end
 	cell.ribbons, cell.denseRibbons = BuildRibbons(list, dense, "a cell's ribbons")
+	cell.ribInval = nil
 end)
 
 -- A cell's stain, see STAIN_GRID. Each square lies on the average spot and surface of the strands in it, and is
@@ -778,19 +790,26 @@ local CellStain = Lazy(function(cell)
 			RibbonVert(cx - rx + ux2, cy - ry + uy2, cz - rz + uz2, normal, u1, v2, r, g, bl)
 		end
 	end) or false
+	cell.stainInval = nil
 end)
 
 -- One merged mesh of every web sheet in a cell, drawn instead of a mesh per settled chunk once the sheets are
 -- too small on screen to tell apart. Same quads as the chunk meshes, so nothing looks different.
 local LazyWeb = Lazy(function(cell)
-	local list, quads = {}, 0
+	local list, quads, waiting = {}, 0, false
 	for _, chunk in ipairs(CellList(cell)) do
-		local sheets = chunk.webSheets
-		if sheets then
-			for _, web in ipairs(sheets) do
-				if quads + web.quads > MAX_CHUNK_QUADS then break end
-				list[#list + 1] = web
-				quads = quads + web.quads
+		-- A chunk that lost strands still holds their sheets, so the merge leaves it out and asks again once it
+		-- has been rebuilt.
+		if chunk.invalid then
+			waiting = true
+		else
+			local sheets = chunk.webSheets
+			if sheets then
+				for _, web in ipairs(sheets) do
+					if quads + web.quads > MAX_CHUNK_QUADS then break end
+					list[#list + 1] = web
+					quads = quads + web.quads
+				end
 			end
 		end
 	end
@@ -798,7 +817,7 @@ local LazyWeb = Lazy(function(cell)
 	cell.farWeb = BuildMesh(quads, WEB, "a far settled cell", function()
 		for _, web in ipairs(list) do Lay(web) end
 	end) or false
-	cell.webStale = false
+	cell.webStale, cell.webInval = waiting, nil
 end)
 
 -- Tubes are only rebuilt for chunks near enough to draw them. Further off a chunk draws ribbons, which keep
@@ -1076,11 +1095,12 @@ end
 local function Mode(cell, z)
 	if not framed then return "chunks" end
 	if z - cell.R <= levelDepth[MERGE_LEVEL - 1] then return "chunks" end
-	if cell.ribbons == nil or cell.ribbonsStale and RealTime() - cell.ribbonsAt >= RIBBON_EVERY then
+	if cell.ribInval or cell.ribbons == nil or cell.ribbonsStale and RealTime() - cell.ribbonsAt >= RIBBON_EVERY then
 		CellRibbons(cell)
 	end
-	-- Still nil when the frame ran out of time to build it, so the chunks stand in.
-	if cell.ribbons == nil or cell.unmerged then return "chunks" end
+	-- A cell that lost strands draws its own chunks until the merged mesh is built again, so nothing shows a
+	-- strand that has gone.
+	if cell.ribbons == nil or cell.unmerged or cell.ribInval then return "chunks" end
 	return "ribbons"
 end
 
@@ -1108,6 +1128,14 @@ end
 -- Draws one chunk's skin. Ribbons stand in for tubes that aren't built yet, and tubes for ribbons, so a chunk
 -- shows whichever it has rather than nothing.
 local function DrawChunk(chunk, tier, dense)
+	-- A chunk that just lost strands is built before it draws: a mesh with a culled strand in it is never shown.
+	if chunk.invalid then
+		if invalidLeft <= 0 then return end
+		local started = SysTime()
+		Build(chunk)
+		invalidLeft = invalidLeft - (SysTime() - started)
+		if EvilFungus.Client.chunks[chunk.key] ~= chunk then return end
+	end
 	local tubes, ribbons
 	if dense then tubes, ribbons = chunk.denseMesh, chunk.denseRibbons else tubes, ribbons = chunk.mesh, chunk.ribbons end
 	-- Judged on both skins, or a chunk with tubes in only one would build ribbons for the other every time it grew.
@@ -1297,7 +1325,7 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 	local t = SysTime()
 	local frame = FrameNumber()
 	if main then Use() else Legacy() end
-	lazyLeft = LAZY_MS / 1000
+	lazyLeft, invalidLeft = LAZY_MS / 1000, INVALID_MS / 1000
 	if main and rebuilt ~= frame then
 		rebuilt = frame
 		Show()
@@ -1336,8 +1364,10 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 		for i = 1, visCount do
 			local cell = vis[i]
 			if visZ[i] - cell.R > from and not cell.hidden then
-				if cell.stain == nil or cell.stainStale and RealTime() - cell.stainAt >= RIBBON_EVERY then CellStain(cell) end
-				Blit(cell.stain, "stains")
+				-- stainAt is only stamped once the cell has a stain.
+				local stale = cell.stain and cell.stainStale and RealTime() - cell.stainAt >= RIBBON_EVERY
+				if cell.stain == nil or stale or cell.stainInval then CellStain(cell) end
+				if not cell.stainInval then Blit(cell.stain, "stains") end
 			end
 		end
 	end
@@ -1359,8 +1389,8 @@ EvilFungus.DrawPass("EvilFungusRender", function(main)
 				end
 			end
 		elseif z - cell.R <= MAX_RANGE then
-			if cell.webStale or cell.farWeb == nil then LazyWeb(cell) end
-			Blit(cell.farWeb, "webFar")
+			if cell.webStale or cell.farWeb == nil or cell.webInval then LazyWeb(cell) end
+			if not cell.webInval then Blit(cell.farWeb, "webFar") end
 		end
 	end
 	t = EvilFungus.Measure("fungus mat", t)

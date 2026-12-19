@@ -74,6 +74,8 @@ EvilFungus.SETTINGS = {
 		help = "How much it branches off at random instead of heading somewhere, and how much its paths wander" },
 	{ name = "split", default = 4, min = 1, max = 12, decimals = 0, label = "Splitting",
 		help = "How many things it can go after at once, sending part of its body through the mat to each. It only splits as far as it has body for. At 1 it keeps itself together" },
+	{ name = "fragments", default = 1, min = 0, max = 1, label = "Free fragments",
+		help = "Every few seconds it walks the mat a piece at a time. A piece cut off from the rest with ten or more strands gets a colony of its own, with its own goal, instead of growing in the big mat's shadow. A smaller piece stays in the mat it grew on, so a mat broken in many places does not turn into a swarm of tiny fungi. At 0 broken-off pieces stay with the colony that owns them" },
 	{ name = "spores", default = 1, min = 0, max = 10, decimals = 2, label = "Spores",
 		help = "How often a well-fed fungus throws spores that start new patches nearby. At 0 it never does" },
 	{ name = "carried", default = 1, min = 0, max = 10, decimals = 2, label = "Carried spores", needs = "EvilCrawler",

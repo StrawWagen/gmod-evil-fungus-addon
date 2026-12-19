@@ -245,9 +245,10 @@ local function Wires(shapes, rag, c, nest, up, t, light, S)
 	end
 end
 
--- The head's still working, just not for them anymore. You can see it going down the vein.
+-- The head's still working, just not for them anymore. You can see it going down the vein. A wrapped body with
+-- nobody left in it keeps the vein too: the body still drains into the nest through its head.
 local function Vein(shapes, rag, c, nest, up, now, light, S)
-	local head = not c.whole and c.head and rag:GetBonePosition(c.head)
+	local head = c.head and rag:GetBonePosition(c.head)
 	if not head then return end
 	local into = nest + up
 	local bow = (head + into) * 0.5 + up * VEIN_BOW
