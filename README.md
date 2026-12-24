@@ -28,6 +28,7 @@ Entities > Syhgma's Evil Entities > Evil Fungus. Point it at the world, not a pr
 - Throws spores to start new patches
 - Can raise some of the bodies it keeps as husks that drag people back to it, then burst into new patches somewhere high (off by default)
 - Burns, gets blown apart by explosions and cut by bullets, and is scared of fire
+- Pieces of ten or more strands broken off by fire or damage grow as fungi of their own; smaller ones stay with their colony (Free fragments, on by default)
 - Eats VJ Base and ZBase NPCs too
 
 ## Settings

@@ -86,6 +86,15 @@ function M.Stale(chunk, delay)
 	chunk.cell.ribbonsStale, chunk.cell.stainStale = true, true
 end
 
+-- A strand that has gone has to stop being drawn at once: growth can wait for the next rebuild, a removal can't,
+-- so every mesh built around it is refused until it is built again.
+function M.Invalidate(chunk)
+	if not chunk then return end
+	chunk.invalid = true
+	chunk.cell.ribInval, chunk.cell.stainInval, chunk.cell.webInval = true, true, true
+	M.Stale(chunk, GROWN)
+end
+
 -- A chunk with nothing left in it is forgotten, and its cell too once it's empty.
 function M.DropChunk(chunk)
 	M.chunks[chunk.key] = nil
@@ -99,6 +108,7 @@ function M.DropChunk(chunk)
 	local cell = chunk.cell
 	cell.chunks[chunk] = nil
 	cell.dirty, cell.ribbonsStale, cell.stainStale, cell.webStale = true, true, true, true
+	cell.ribInval, cell.stainInval, cell.webInval = true, true, true
 	if next(cell.chunks) == nil then
 		if cell.ribbons then cell.ribbons:Destroy() end
 		if cell.denseRibbons then cell.denseRibbons:Destroy() end
@@ -125,7 +135,7 @@ local function RemoveEdge(e)
 	if chunk and chunk.edges[e] then
 		chunk.edges[e] = nil
 		chunk.count = chunk.count - 1
-		M.Stale(chunk, GROWN)
+		M.Invalidate(chunk)
 	end
 end
 
@@ -174,7 +184,7 @@ net.Receive("EvilFungusDrop", function()
 			if chunk and chunk.patches[node] then
 				chunk.patches[node] = nil
 				chunk.count = chunk.count - 1
-				M.Stale(chunk, GROWN)
+				M.Invalidate(chunk)
 			end
 			M.nodes[node.nid] = nil
 			M.count = M.count - 1

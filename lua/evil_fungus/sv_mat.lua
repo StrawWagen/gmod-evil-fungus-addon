@@ -72,6 +72,7 @@ local function Place(self, node)
 	node.id = self.nextId
 	self.nextId = self.nextId + 1
 	self.nodes[node.id] = node
+	node.mat = self
 	self.count = self.count + 1
 	if node.m > EMPTY then self.full[node] = true end
 	if node.air then self.air[node] = true end
@@ -129,6 +130,7 @@ local function Unplace(self, node)
 	end
 	self.full[node], self.air[node], self.burning[node] = nil, nil, nil
 	self.nodes[node.id] = nil
+	node.mat = nil
 	self.count = self.count - 1
 end
 
@@ -169,6 +171,87 @@ function Mat:Absorb(other)
 	other.nodes, other.cells, other.cellCount, other.full, other.air, other.burning, other.count = {}, {}, 0, {}, {}, {}, 0
 	other.woven, other.wovenCount, other.settled, other.settledCount, other.felt = {}, 0, {}, 0, {}
 	other.mins, other.maxs = nil, nil
+end
+
+-- How many folded strands a felt patch carries, through patches folded inside runs.
+local function Under(list)
+	local n = 0
+	for _, s in ipairs(list) do
+		if s.sleepers then n = n + Under(s.sleepers) else n = n + 1 end
+	end
+	return n
+end
+
+-- A patch asleep inside a run stays in its cell's lookup so it still covers its ground and wakes when something
+-- comes near. Move those entries with the run: left in the old mat, its Wake would rouse and unfold patches
+-- that now belong to the new one.
+local function Carry(self, out, list)
+	for _, s in ipairs(list) do
+		if s.felt then
+			local set = self.felt[s.felt]
+			if set and set[s] then
+				set[s] = nil
+				if next(set) == nil then self.felt[s.felt] = nil end
+				local mine = out.felt[s.felt] or {}
+				mine[s] = true
+				out.felt[s.felt] = mine
+			end
+		end
+		if s.sleepers then Carry(self, out, s.sleepers) end
+	end
+end
+
+-- Lifts a joined set of strands out of this mat into a mat of its own, leaving the rest behind. Strands keep
+-- their links and their net ids, so the client is never told anything moved: the piece simply belongs to
+-- another fungus now, and only the mat-local ids are handed out afresh. Whatever the strands carried -- burning,
+-- scabs, a woven catch, a settled patch and its cell -- is handed to the new mat with them, since that
+-- bookkeeping lives in the mat rather than on the strand.
+function Mat:Carve(set)
+	local out = EvilFungus.NewMat()
+	out.dense = self.dense
+	for node in pairs(set) do
+		-- Only what this mat still holds awake: a strand that has been folded asleep under a patch since the set
+		-- was made is still listed in that patch's sleepers, and one cut away is dead. Placing either into the
+		-- new mat too would count, simulate and draw the same strand twice. Callers walk the mat fresh instead.
+		if not node.dead and self.nodes[node.id] == node then
+			local burning, scabbed = self.burning[node], self.scabs[node]
+			local woven, settled = self.woven[node], self.settled[node]
+			local felt = node.felt and self.felt[node.felt]
+			Unplace(self, node)
+			Place(out, node)
+			if burning then out.burning[node] = burning end
+			if woven then
+				self.woven[node] = nil
+				self.wovenCount = self.wovenCount - 1
+				out.woven[node] = true
+				out.wovenCount = out.wovenCount + 1
+			end
+			if settled then
+				self.settled[node] = nil
+				self.settledCount = self.settledCount - 1
+				out.settled[node] = true
+				out.settledCount = out.settledCount + 1
+			end
+			if felt then
+				felt[node] = nil
+				if next(felt) == nil then self.felt[node.felt] = nil end
+				local mine = out.felt[node.felt] or {}
+				mine[node] = true
+				out.felt[node.felt] = mine
+			end
+			if scabbed then
+				self.scabs[node] = nil
+				out.scabs[node] = true
+			end
+			if node.felt and node.sleepers then
+				local count = Under(node.sleepers)
+				self.sleeping = self.sleeping - count
+				out.sleeping = out.sleeping + count
+			end
+			if node.sleepers then Carry(self, out, node.sleepers) end
+		end
+	end
+	return out
 end
 
 -- Settled mat destroyed outright (rather than woken) takes everything sleeping under it with it: strands
@@ -243,6 +326,7 @@ function Mat:Remove(node)
 	self.nodes[node.id] = nil
 	self.count = self.count - 1
 	node.dead = true
+	node.mat = nil
 	if node.sleepers and not node.waking then Bury(self, node) end
 end
 

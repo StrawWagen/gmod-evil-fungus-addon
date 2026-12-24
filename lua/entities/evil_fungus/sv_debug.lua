@@ -4,7 +4,7 @@ local LIFT = 2
 local WAVE_BAND = 16
 local D_SHOWN = 6
 local FED_DRAW = 0.3
-local DRAW_MAX = 3000
+local DRAW_MAX = 12000
 
 local MASS = Color(240, 160, 40)
 local FED = Color(60, 220, 255)
@@ -37,13 +37,24 @@ function ENT:DebugDraw(now)
 		return false
 	end
 
-	local drawn = 0
+	-- One line per link, and DRAW_MAX counts the lines drawn rather than a node's edges, so a big colony keeps
+	-- its lines up to the cap instead of running out partway through the table. A folded patch is in mat.nodes
+	-- as the merged stand-in for the strands asleep under it, and those sleepers are only asleep: what the mat
+	-- simulates is the patch's links, so those are the lines drawn, not the sleepers' old ones too.
+	-- Only links between strands that are live in this mat: a sleepers' retained edge would otherwise redraw a
+	-- line under the patch standing in for it. A live strand has this mat on it; a sleeping one doesn't.
+	local function Live(node)
+		return node.mat == mat and not node.dead
+	end
+	local drawn, lines = 0, {}
 	for _, node in pairs(mat.nodes) do
 		if drawn >= DRAW_MAX then break end
 		if Seen(node.pos) then
-			drawn = drawn + #node.edges
 			for _, e in ipairs(node.edges) do
-				if e.a == node then
+				if drawn >= DRAW_MAX then break end
+				if not lines[e] and Live(e.a) and Live(e.b) then
+					lines[e] = true
+					drawn = drawn + 1
 					local k = math.Clamp((mat:Conductance(e, now) - floor) / (D_SHOWN - floor), 0, 1)
 					local c = Color(80 + 175 * k, 80 + 160 * k, 75 + 110 * k)
 					debugoverlay.Line(e.a.pos + e.a.normal * LIFT, e.b.pos + e.b.normal * LIFT, life, c, true)
@@ -74,6 +85,7 @@ function ENT:DebugDraw(now)
 	end
 
 	self:DebugNav(life)
+	self:DebugSplit(life)
 	if self.Goal and not self.Goal.dead then debugoverlay.Cross(self.Goal.pos, 16, life, GOAL, true) end
 	if self.Target then debugoverlay.Cross(self.Target, 10, life, TARGET, true) end
 	for i = 2, #(self.Parts or {}) do
@@ -84,29 +96,37 @@ function ENT:DebugDraw(now)
 		debugoverlay.Line(self.Center, self.Prey:GetPos(), life, PREY, true)
 	end
 	local state = self.Eating and "feeding" or self.Hunting and "hunting" or self.Tending and "tending" or self.Resting and "resting" or "roaming"
+	-- Only a colony a split made carries a clock: the time left before it is removed for not growing. Every other
+	-- colony has none and prints a dash.
+	local left = self:LameLeft(now)
+	local lame = left and ("lame %.1f"):format(math.max(0, left)) or "lame --"
 	local at, r = self.Center + self.Up * 24, self.CostReport
 	local air = 0
 	for _ in pairs(mat.air) do air = air + 1 end
-	debugoverlay.EntityTextAtPosition(at, 0, ("%s  body %d  parts %d  mat %d  settled %d  asleep %d  air %d  tunnel %.2f"):format(state, self.Body, #(self.Parts or {}), mat.count, mat.settledCount or 0, mat.sleeping or 0, air, self.Tunnel or 0), life, TARGET)
+	local readout = ("%s  body %d  parts %d  mat %d  settled %d  asleep %d  air %d  tunnel %.2f"):format(
+		state, self.Body, #(self.Parts or {}), mat.count, mat.settledCount or 0, mat.sleeping or 0, air, self.Tunnel or 0)
+	local tint = self.Colour or TARGET
+	debugoverlay.EntityTextAtPosition(at, 0, readout .. "  " .. lame, life, tint)
 	debugoverlay.EntityTextAtPosition(at, 1, ("ms/s  decide %.2f  flow %.2f  grow %.2f  nav %.2f  settle %.2f  feel %.2f"):format(
-		r.decide or 0, r.flow or 0, r.grow or 0, r.nav or 0, r.settle or 0, r.feel or 0), life, TARGET)
+		r.decide or 0, r.flow or 0, r.grow or 0, r.nav or 0, r.settle or 0, r.feel or 0), life, tint)
 	local nav = self.Plan and ("%s %d"):format(self.Plan.probes and "probing" or "searching", self.Plan.expanded) or self.Route and ("%s %d/%d%s"):format(self.Route.probed and "probe route" or "route", self.Route.i, #self.Route.points, self.Route.partial and " partial" or "") or "greedy"
-	debugoverlay.EntityTextAtPosition(at, 4, "nav  " .. nav, life, TARGET)
+	debugoverlay.EntityTextAtPosition(at, 4, "nav  " .. nav, life, tint)
 	local mind = self.Mind
-	debugoverlay.EntityTextAtPosition(at, 2, ("mind %.2f  kept %.2f  wired %.2f"):format(mind:Level(), mind.kept, mind.wired), life, TARGET)
+	local mindText = ("mind %.2f  kept %.2f  wired %.2f"):format(mind:Level(), mind.kept, mind.wired)
+	debugoverlay.EntityTextAtPosition(at, 2, mindText, life, tint)
 	local knows = {}
 	for tactic in SortedPairs(EvilFungus.TACTICS) do knows[#knows + 1] = ("%s %.2f"):format(tactic, mind:Knows(tactic)) end
-	debugoverlay.EntityTextAtPosition(at, 3, "knows  " .. table.concat(knows, "  "), life, TARGET)
+	debugoverlay.EntityTextAtPosition(at, 3, "knows  " .. table.concat(knows, "  "), life, tint)
 	local goal = self.Goal
 	if goal and not goal.dead then
 		debugoverlay.EntityTextAtPosition(at, 5, ("goal  body %.2f  air %s  felt %s  edges %d  held %.1f"):format(
 			goal.m, goal.air and "yes" or "no", goal.felt and "yes" or "no", #goal.edges,
-			goal.sat and math.max(0, CurTime() - goal.sat) or 0), life, TARGET)
+			goal.sat and math.max(0, CurTime() - goal.sat) or 0), life, tint)
 		local reach = self:Reachable(goal)
 		local d = self.Dist and self.Dist[goal]
 		debugoverlay.EntityTextAtPosition(at, 6, ("flow  dist %s  body %s  fed %s"):format(
 			d and ("%.0f"):format(d) or "none",
 			reach and "on its way" or "unreachable",
-			goal.fed and ("%.2fs ago"):format(now - goal.fed) or "no"), life, TARGET)
+			goal.fed and ("%.2fs ago"):format(now - goal.fed) or "no"), life, tint)
 	end
 end
